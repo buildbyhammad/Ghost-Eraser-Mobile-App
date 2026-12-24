@@ -157,7 +157,8 @@ fun ColabConnectSheet(
 
     fun copyCommandToClipboard() {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("GhostEraser Colab Command", ColabCommandProvider.COLAB_CELL_COMMAND))
+        val command = ColabCommandProvider.commandForNotebook(backendStatus.notebookUrl)
+        clipboard.setPrimaryClip(ClipData.newPlainText("GhostEraser Colab Command", command))
         onCopyCommandDone()
     }
 
@@ -373,7 +374,7 @@ fun ColabConnectSheet(
                         LiquidGlassPrimaryButton(
                             onClick = {
                                 copyCommandToClipboard()
-                                onRunInColab(backendStatus.notebookUrl)
+                                onRunInColab(ColabCommandProvider.resolveColabLaunchUrl(backendStatus.notebookUrl))
                             },
                             modifier = Modifier
                                 .fillMaxWidth()

@@ -40,4 +40,56 @@ object ColabCommandProvider {
             appendLine("''')).decode('utf-8'))")
         }.trimEnd()
     }
+
+    private val GITHUB_COLAB_REGEX = Regex(
+        """^https://colab\.research\.google\.com/github/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/blob/([A-Za-z0-9_.-]+)/.*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GITHUB_REPO_REGEX = Regex(
+        """^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/(?:tree|blob)/([A-Za-z0-9_.-]+)(?:/.*)?)?/?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private data class GitHubRef(val owner: String, val repo: String, val branch: String)
+
+    private fun parseGitHubRef(url: String): GitHubRef? {
+        val clean = url.trim()
+        GITHUB_COLAB_REGEX.matchEntire(clean)?.let { m ->
+            return GitHubRef(m.groupValues[1], m.groupValues[2], m.groupValues[3])
+        }
+        GITHUB_REPO_REGEX.matchEntire(clean)?.let { m ->
+            val branch = m.groupValues[3].ifBlank { "main" }
+            return GitHubRef(m.groupValues[1], m.groupValues[2], branch)
+        }
+        return null
+    }
+
+    /**
+     * Converts a pasted GitHub repo URL into a direct 1-click Google Colab notebook link;
+     * keeps existing Colab Drive/GitHub URLs intact.
+     */
+    fun resolveColabLaunchUrl(notebookUrl: String): String {
+        val clean = notebookUrl.trim()
+        if (clean.startsWith("https://colab.research.google.com/", ignoreCase = true)) {
+            return clean
+        }
+        parseGitHubRef(clean)?.let { ref ->
+            return "https://colab.research.google.com/github/${ref.owner}/${ref.repo}/blob/${ref.branch}/backend/colab/GhostEraser_Colab_T4.ipynb"
+        }
+        return clean.takeIf { it.startsWith("https://", ignoreCase = true) }
+            ?: "https://colab.research.google.com/"
+    }
+
+    /**
+     * Returns a 2-line GitHub loader when the user linked a GitHub repo/Colab notebook,
+     * or the compact 143-line self-contained launcher for Google Drive notebooks.
+     */
+    fun commandForNotebook(notebookUrl: String): String {
+        parseGitHubRef(notebookUrl)?.let { ref ->
+            val rawUrl =
+                "https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${ref.branch}/backend/colab/ghosteraser_colab_server.py"
+            return "import urllib.request\nexec(urllib.request.urlopen(\"$rawUrl\").read().decode(\"utf-8\"))"
+        }
+        return COLAB_CELL_COMMAND
+    }
 }

@@ -40,6 +40,18 @@ class GhostEraserLogicTest {
     }
 
     @Test
+    fun colabCommand_generatesTwoLineLoaderAndLaunchUrlForGitHubRepo() {
+        val repoUrl = "https://github.com/buildbyhammad/GhostEraser"
+        assertEquals(
+            "https://colab.research.google.com/github/buildbyhammad/GhostEraser/blob/main/backend/colab/GhostEraser_Colab_T4.ipynb",
+            ColabCommandProvider.resolveColabLaunchUrl(repoUrl)
+        )
+        val cmd = ColabCommandProvider.commandForNotebook(repoUrl)
+        assertEquals(2, cmd.lines().size)
+        assertTrue(cmd.contains("raw.githubusercontent.com/buildbyhammad/GhostEraser/main/backend/colab/ghosteraser_colab_server.py"))
+    }
+
+    @Test
     fun colabParser_parsesDeepLinkWithEncodedUrlAndKey() {
         val raw = "ghosteraser://connect?url=https%3A%2F%2Fdemo-t4.trycloudflare.com%2F&key=secret_key_42"
         val parsed = ColabLinkParser.parse(raw)
