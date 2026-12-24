@@ -47,7 +47,6 @@ import com.example.data.local.GhostEraserDatabase
 import com.example.data.remote.GhostEraserBridgeClient
 import com.example.data.repository.StudioRepository
 import com.example.media.IdmDownloadEngine
-import com.example.media.OnDeviceOcrScanner
 import com.example.media.VideoMediaManager
 import com.example.ui.components.GlassNavDestination
 import com.example.ui.components.LiquidGlassFloatingNavBar
@@ -75,7 +74,6 @@ class MainActivity : ComponentActivity() {
             dao = dao,
             prefsStore = BridgePreferencesStore(appCtx),
             mediaManager = mediaManager,
-            ocrScanner = OnDeviceOcrScanner(),
             backendClient = GhostEraserBridgeClient(),
             idmEngine = IdmDownloadEngine(dao, mediaManager)
         )

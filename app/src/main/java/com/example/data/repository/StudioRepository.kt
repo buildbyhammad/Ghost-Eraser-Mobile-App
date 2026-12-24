@@ -18,7 +18,6 @@ import com.example.data.remote.ExtractResponseDto
 import com.example.data.remote.GhostEraserBridgeClient
 import com.example.media.IdmDownloadEngine
 import com.example.media.MediaSnifferParser
-import com.example.media.OnDeviceOcrScanner
 import com.example.media.VideoMediaManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,7 +31,6 @@ class StudioRepository(
     private val dao: GhostEraserDao,
     private val prefsStore: BridgePreferencesStore,
     private val mediaManager: VideoMediaManager,
-    private val ocrScanner: OnDeviceOcrScanner,
     private val backendClient: GhostEraserBridgeClient,
     private val idmEngine: IdmDownloadEngine
 ) {
@@ -64,7 +62,7 @@ class StudioRepository(
             hardwareLabel = if (isOnline) hardware else if (connState == ColabConnectionState.CONNECTING) "Connecting..." else "Disconnected",
             lastLatencyMs = latency,
             lastError = error,
-            preferredEngine = if (isOnline) EraseEngineMode.REMOTE_LAMA_GPU else EraseEngineMode.LOCAL_GPU_SHADER
+            preferredEngine = EraseEngineMode.REMOTE_LAMA_GPU
         )
     }
 

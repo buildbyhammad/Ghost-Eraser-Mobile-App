@@ -34,6 +34,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Pause
@@ -99,11 +101,9 @@ import com.example.ui.theme.SubtleMauve
 import com.example.ui.theme.VelvetOxblood
 import com.example.ui.theme.WarmPorcelain
 import kotlin.math.abs
-import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
-private const val MIN_TIMELINE_ZOOM = 1.0f
-private const val MAX_TIMELINE_ZOOM = 8.0f
 private val LEAD_PADDING_DP = 24.dp
 private val TRAIL_PADDING_DP = 76.dp
 private val RAIL_WIDTH_DP = 44.dp
@@ -165,13 +165,13 @@ fun TimelineDock(
         TimelineSnapEngine.findNearestMarker(playheadMs, markers, toleranceMs = 240L)
     }
 
-    var zoomScale by remember { mutableFloatStateOf(1.2f) }
+    var dpPerSec by remember(safeDuration) { mutableFloatStateOf(-1f) }
+    var lastTrackPx by remember(safeDuration) { mutableFloatStateOf(0f) }
     val horizontalScrollState = rememberScrollState()
     val verticalLayerScrollState = rememberScrollState()
     val haptic = LocalHapticFeedback.current
 
-    val latestPlayheadFrac by rememberUpdatedState(playheadFraction)
-    val latestZoom by rememberUpdatedState(zoomScale)
+    val latestPlayheadMs by rememberUpdatedState(playheadMs)
 
     // Precompute magnetic snap targets (markers + playhead + bounds + video trim)
     val baseSnapTargets = remember(markers, playheadMs, safeTrimStart, safeTrimEnd, safeDuration) {
@@ -225,25 +225,60 @@ fun TimelineDock(
                 )
             }
 
-            // Centered Crisp White Play / Pause Circle (48dp touch target)
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .testTag("editor_play_pause_button")
+            // Centered Frame-Step (-1f) + Crisp White Play/Pause + Frame-Step (+1f)
+            Row(
+                modifier = Modifier.align(Alignment.Center),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(WarmPorcelain),
-                    contentAlignment = Alignment.Center
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val prevFrame = (playheadMs - TimelineTimeScale.FRAME_MS_30FPS).coerceAtLeast(0L)
+                        onSeekTo(prevFrame)
+                    },
+                    modifier = Modifier.testTag("timeline_prev_frame_button")
                 ) {
                     Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = stringResource(R.string.cd_play_pause),
-                        tint = ObsidianNoir,
-                        modifier = Modifier.size(21.dp)
+                        imageVector = Icons.Rounded.ChevronLeft,
+                        contentDescription = "Previous frame",
+                        tint = MutedMauve,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.testTag("editor_play_pause_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(WarmPorcelain),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_play_pause),
+                            tint = ObsidianNoir,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val nextFrame = (playheadMs + TimelineTimeScale.FRAME_MS_30FPS).coerceAtMost(safeDuration)
+                        onSeekTo(nextFrame)
+                    },
+                    modifier = Modifier.testTag("timeline_next_frame_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Next frame",
+                        tint = MutedMauve,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -406,28 +441,11 @@ fun TimelineDock(
             }
         }
 
-        // 3. Multi-Track Timeline Surface with Outer 2-Finger Pinch-to-Zoom
+        // 3. Multi-Track Timeline Surface with Outer 2-Finger Pinch-to-Zoom (True dpPerSecond Frame Expansion)
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .pointerInput(Unit) {
-                    // Strictly 2+ finger pinch-to-zoom so 1-finger layer scrolling is NEVER interrupted
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        do {
-                            val event = awaitPointerEvent()
-                            val pressedCount = event.changes.count { it.pressed }
-                            if (pressedCount >= 2) {
-                                val zoomDelta = event.calculateZoom()
-                                if (abs(zoomDelta - 1f) > 0.005f) {
-                                    zoomScale = (latestZoom * zoomDelta).coerceIn(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM)
-                                    event.changes.forEach { it.consume() }
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    }
-                }
                 .testTag("timeline_filmstrip_scrubber")
         ) {
             val density = LocalDensity.current
@@ -436,18 +454,40 @@ fun TimelineDock(
             val leadPadPx = with(density) { LEAD_PADDING_DP.toPx() }
             val trailPadPx = with(density) { TRAIL_PADDING_DP.toPx() }
 
-            val zoomedTrackDp = (trackViewportDp - 12.dp).coerceAtLeast(140.dp) * zoomScale
+            val minDpPerSec = TimelineTimeScale.minDpPerSec(trackViewportDp.value, safeDuration)
+            val maxDpPerSec = TimelineTimeScale.MAX_DP_PER_SEC
+            val activeDpPerSec = if (dpPerSec <= 0f) {
+                minDpPerSec
+            } else {
+                dpPerSec.coerceIn(minDpPerSec, maxDpPerSec)
+            }
+            val latestDpPerSec by rememberUpdatedState(activeDpPerSec)
+            val latestMinDpPerSec by rememberUpdatedState(minDpPerSec)
+
+            val zoomedTrackDp = TimelineTimeScale.trackWidthDp(safeDuration, activeDpPerSec, (trackViewportDp - 12.dp).value).dp
             val zoomedTrackPx = with(density) { zoomedTrackDp.toPx().coerceAtLeast(1f) }
             val totalContentWidthDp = LEAD_PADDING_DP + zoomedTrackDp + TRAIL_PADDING_DP
             val totalContentWidthPx = leadPadPx + zoomedTrackPx + trailPadPx
             val snapThresholdMs = TimelineSnapEngine.computeThresholdMs(safeDuration, zoomedTrackPx)
+            val relativeZoom = (activeDpPerSec / minDpPerSec).coerceAtLeast(1f)
 
-            // Keep playhead comfortably in view when zoom changes
-            LaunchedEffect(zoomScale) {
-                val needlePx = leadPadPx + latestPlayheadFrac * zoomedTrackPx
-                val maxScroll = (totalContentWidthPx - trackViewportPx).roundToInt().coerceAtLeast(0)
-                val desired = (needlePx - trackViewportPx * 0.45f).roundToInt().coerceIn(0, maxScroll)
-                horizontalScrollState.scrollTo(desired)
+            // Anchor playhead at its exact visual screen X position whenever zooming in/out
+            LaunchedEffect(zoomedTrackPx) {
+                val prev = lastTrackPx
+                if (prev > 1f && abs(prev - zoomedTrackPx) > 1f) {
+                    val anchored = TimelineTimeScale.anchoredScrollForZoom(
+                        playheadMs = latestPlayheadMs,
+                        durationMs = safeDuration,
+                        leadPadPx = leadPadPx,
+                        oldTrackPx = prev,
+                        newTrackPx = zoomedTrackPx,
+                        currentScrollPx = horizontalScrollState.value.toFloat(),
+                        viewportWidthPx = trackViewportPx,
+                        trailPadPx = trailPadPx
+                    )
+                    horizontalScrollState.scrollTo(anchored)
+                }
+                lastTrackPx = zoomedTrackPx
             }
 
             // Smoothly auto-follow playhead while playing
@@ -464,15 +504,41 @@ fun TimelineDock(
                 }
             }
 
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(safeDuration) {
+                        // Strictly 2+ finger pinch-to-zoom so 1-finger layer scrolling is NEVER interrupted
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    val zoomDelta = event.calculateZoom()
+                                    if (abs(zoomDelta - 1f) > 0.005f) {
+                                        dpPerSec = (latestDpPerSec * zoomDelta)
+                                            .coerceIn(latestMinDpPerSec, maxDpPerSec)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+            ) {
                 // 3A. PINNED TOP SECONDS RULER BAR (ONLY area where playhead can be dragged!)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(32.dp),
+                        .height(34.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Left corner: Compact tap-to-cycle zoom pill (1x / 2.5x / 5x)
+                    // Left corner: Compact tap-to-cycle zoom pill (Fit -> 2x -> Detail -> Frame)
+                    val zoomLabel = when {
+                        activeDpPerSec >= 240f -> "Frm"
+                        relativeZoom < 1.15f -> "Fit"
+                        else -> "${"%.1f".format(relativeZoom)}x"
+                    }
                     Box(
                         modifier = Modifier
                             .width(RAIL_WIDTH_DP)
@@ -480,18 +546,28 @@ fun TimelineDock(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (zoomScale < 1.05f) "1x" else "${"%.1f".format(zoomScale)}x",
+                            text = zoomLabel,
                             style = MonoBadgeStyle,
-                            color = if (zoomScale > 1.3f) RoseBlush else MutedMauve,
+                            color = if (activeDpPerSec >= 240f) ChampagneGold else if (relativeZoom > 1.25f) RoseBlush else MutedMauve,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(CircleShape)
-                                .background(if (zoomScale > 1.3f) CrimsonContainer else VelvetOxblood.copy(alpha = 0.7f))
+                                .background(
+                                    when {
+                                        activeDpPerSec >= 240f -> ChampagneContainer
+                                        relativeZoom > 1.25f -> CrimsonContainer
+                                        else -> VelvetOxblood.copy(alpha = 0.7f)
+                                    }
+                                )
                                 .clickable {
-                                    zoomScale = when {
-                                        zoomScale < 1.8f -> 2.5f
-                                        zoomScale < 4.2f -> 5.0f
-                                        else -> 1.0f
+                                    val pMid = (minDpPerSec * 2.5f).coerceIn(minDpPerSec, 110f)
+                                    val pDetail = 160f.coerceAtLeast(minDpPerSec * 4f).coerceAtMost(maxDpPerSec)
+                                    val pFrame = 310f.coerceAtMost(maxDpPerSec)
+                                    dpPerSec = when {
+                                        activeDpPerSec < pMid * 0.85f -> pMid
+                                        activeDpPerSec < pDetail * 0.85f -> pDetail
+                                        activeDpPerSec < pFrame * 0.85f -> pFrame
+                                        else -> minDpPerSec
                                     }
                                 }
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -511,6 +587,7 @@ fun TimelineDock(
                         scrollOffsetPx = horizontalScrollState.value.toFloat(),
                         leadPadPx = leadPadPx,
                         zoomedTrackPx = zoomedTrackPx,
+                        viewportWidthPx = trackViewportPx,
                         onSeekTo = onSeekTo,
                         onRemoveMarker = onRemoveMarker,
                         onSnapGuideChange = onSnapGuideChange,
@@ -768,12 +845,12 @@ private fun SecondsRulerPlayheadBar(
     scrollOffsetPx: Float,
     leadPadPx: Float,
     zoomedTrackPx: Float,
+    viewportWidthPx: Float,
     onSeekTo: (Long) -> Unit,
     onRemoveMarker: (Long) -> Unit,
     onSnapGuideChange: (Long?) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val durationSec = (durationMs / 1000f).coerceAtLeast(1f)
     val pxPerSec = zoomedTrackPx / durationSec
@@ -786,17 +863,18 @@ private fun SecondsRulerPlayheadBar(
     val latestRemoveMarker by rememberUpdatedState(onRemoveMarker)
     val latestSnapGuide by rememberUpdatedState(onSnapGuideChange)
 
-    val majorStepSec = remember(pxPerSec) {
-        when {
-            pxPerSec >= 240f -> 0.5f
-            pxPerSec >= 110f -> 1f
-            pxPerSec >= 55f -> 2f
-            pxPerSec >= 24f -> 5f
-            pxPerSec >= 12f -> 10f
-            else -> 15f
-        }
-    }
-    val majorCount = ceil((durationSec / majorStepSec).toDouble()).toInt().coerceAtLeast(1)
+    val majorStepSec = remember(pxPerSec) { TimelineTimeScale.computeMajorStepSec(pxPerSec) }
+    val minorDivs = remember(majorStepSec) { TimelineTimeScale.minorSubdivisions(majorStepSec) }
+    val minorStepSec = majorStepSec / minorDivs.toFloat()
+
+    // Compute visible time window so even 10-minute clips at 360dp/s frame-zoom stay 60fps
+    val visibleStartSec = (((scrollOffsetPx - leadPadPx) / zoomedTrackPx) * durationSec - majorStepSec)
+        .coerceIn(0f, durationSec)
+    val visibleEndSec = (((scrollOffsetPx + viewportWidthPx - leadPadPx) / zoomedTrackPx) * durationSec + majorStepSec)
+        .coerceIn(0f, durationSec)
+    val firstMajorIdx = floor((visibleStartSec / majorStepSec).toDouble()).toInt().coerceAtLeast(0)
+    val lastMajorIdx = (floor((visibleEndSec / majorStepSec).toDouble()).toInt() + 1)
+        .coerceAtMost(floor((durationSec / majorStepSec).toDouble()).toInt() + 1)
 
     Box(
         modifier = modifier
@@ -807,7 +885,6 @@ private fun SecondsRulerPlayheadBar(
                     onTap = { offset ->
                         val contentX = offset.x + latestScroll
                         val rawMs = (((contentX - leadPadPx) / zoomedTrackPx).coerceIn(0f, 1f) * durationMs).toLong()
-                        // If tapping near a marker diamond, jump cleanly to that marker
                         val hitMarker = TimelineSnapEngine.findNearestMarker(rawMs, latestMarkers, toleranceMs = latestThreshold * 2)
                         latestSeek(hitMarker ?: rawMs)
                     },
@@ -856,20 +933,23 @@ private fun SecondsRulerPlayheadBar(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val h = size.height
-            val minorStep = majorStepSec / 4f
-            var t = 0f
-            while (t <= durationSec + 0.001f) {
+            val startMinor = floor((visibleStartSec / minorStepSec).toDouble()).toInt().coerceAtLeast(0)
+            val endMinor = (floor((visibleEndSec / minorStepSec).toDouble()).toInt() + 1)
+                .coerceAtMost(floor((durationSec / minorStepSec).toDouble()).toInt() + 1)
+
+            for (mIdx in startMinor..endMinor) {
+                val t = mIdx * minorStepSec
+                if (t > durationSec + 0.002f) break
                 val x = leadPadPx + (t / durationSec) * zoomedTrackPx - scrollOffsetPx
                 if (x in -10f..(size.width + 10f)) {
-                    val isMajor = abs((t / majorStepSec) - (t / majorStepSec).roundToInt()) < 0.05f
+                    val isMajor = (mIdx % minorDivs == 0)
                     drawLine(
-                        color = if (isMajor) SubtleMauve else MaroonHairline.copy(alpha = 0.7f),
+                        color = if (isMajor) SubtleMauve else MaroonHairline.copy(alpha = 0.72f),
                         start = Offset(x, if (isMajor) h * 0.56f else h * 0.76f),
                         end = Offset(x, h),
-                        strokeWidth = if (isMajor) 2.2f else 1.3f
+                        strokeWidth = if (isMajor) 2.2f else 1.25f
                     )
                 }
-                t += minorStep
             }
 
             // Golden Diamond Markers on the Seconds Ruler
@@ -907,21 +987,16 @@ private fun SecondsRulerPlayheadBar(
             }
         }
 
-        // Major Second Labels translated by -scrollOffsetPx
-        for (i in 0..majorCount) {
+        // Visible Major Second / Sub-Second Labels translated by -scrollOffsetPx
+        for (i in firstMajorIdx..lastMajorIdx) {
             val sec = i * majorStepSec
             if (sec > durationSec + 0.01f) break
             val xPx = (leadPadPx + (sec / durationSec) * zoomedTrackPx - scrollOffsetPx).roundToInt()
-            if (xPx < -40 || xPx > with(density) { 420.dp.toPx() }) continue
-            val labelText = if (majorStepSec < 1f && sec % 1f != 0f) {
-                "${"%.1f".format(sec)}s"
-            } else {
-                "${sec.roundToInt()}s"
-            }
+            if (xPx < -44 || xPx > (viewportWidthPx + 44f).roundToInt()) continue
             Text(
-                text = labelText,
+                text = TimelineTimeScale.formatRulerLabel(sec, majorStepSec),
                 style = MaterialTheme.typography.labelSmall,
-                color = SubtleMauve,
+                color = if (majorStepSec <= 0.21f) RoseBlush.copy(alpha = 0.85f) else SubtleMauve,
                 modifier = Modifier.offset { IntOffset(xPx - 6, 1) }
             )
         }
@@ -974,12 +1049,17 @@ private fun EditableVideoClipTrack(
             .clickable(onClick = onSelect)
             .testTag("timeline_video_clip_track")
     ) {
-        // Full Filmstrip Backdrop
+        // Full Adaptive Filmstrip Backdrop — tiles crisp aspect-preserved frames as time expands
         if (filmstrip.isNotEmpty()) {
+            val tileTargetPx = with(density) { 42.dp.toPx().coerceAtLeast(24f) }
+            val tileCount = (trackWidthPx / tileTargetPx).roundToInt().coerceIn(filmstrip.size.coerceAtMost(8), 96)
             Row(modifier = Modifier.fillMaxSize()) {
-                filmstrip.forEach { frame ->
+                for (tIdx in 0 until tileCount) {
+                    val frameIdx = ((tIdx.toFloat() / tileCount.toFloat()) * filmstrip.size)
+                        .toInt()
+                        .coerceIn(0, filmstrip.lastIndex)
                     Image(
-                        bitmap = frame.asImageBitmap(),
+                        bitmap = filmstrip[frameIdx].asImageBitmap(),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

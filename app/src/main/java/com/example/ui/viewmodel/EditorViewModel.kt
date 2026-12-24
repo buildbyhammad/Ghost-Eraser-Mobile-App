@@ -10,8 +10,6 @@ import com.example.data.local.TextMaskRegionEntity
 import com.example.data.local.VideoProjectEntity
 import com.example.data.repository.ColabRequiredException
 import com.example.data.repository.StudioRepository
-import com.example.media.InpaintShaderState
-import com.example.media.InpaintShaderStateHolder
 import com.example.ui.components.TimelineSnapEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,8 +80,6 @@ class EditorViewModel(
     private val initialPreset: String = "none"
 ) : ViewModel() {
 
-    val shaderStateHolder = InpaintShaderStateHolder()
-
     val backendStatus: StateFlow<StudioBackendStatus> = repository.backendStatusFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudioBackendStatus())
 
@@ -127,7 +123,6 @@ class EditorViewModel(
                             cleanedVideoFile = state.cleanedVideoFile ?: existingCleaned
                         )
                     }
-                    syncShaderState()
 
                     if (project != null && !presetApplied) {
                         presetApplied = true
@@ -157,30 +152,9 @@ class EditorViewModel(
 
     private fun loadFilmstrip(videoPath: String, durationMs: Long) {
         viewModelScope.launch {
-            val frames = repository.extractFilmstrip(videoPath, durationMs, frameCount = 20)
+            val frames = repository.extractFilmstrip(videoPath, durationMs, frameCount = 28)
             _uiState.update { it.copy(filmstrip = frames) }
         }
-    }
-
-    private fun syncShaderState() {
-        val state = _uiState.value
-        val smoothMode = when (state.selectedModel) {
-            EraseModelOption.LAMA -> 0
-            EraseModelOption.TELEA -> 1
-            EraseModelOption.NS -> 2
-        }
-        val previewMasks = if (state.isViewingCleaned) emptyList() else state.masks
-        shaderStateHolder.update(
-            InpaintShaderState(
-                masks = previewMasks,
-                isErasePreviewEnabled = state.isErasePreviewEnabled && !state.isViewingCleaned,
-                isCompareMode = state.isCompareMode && !state.isViewingCleaned,
-                compareSplitX = state.compareSplitFraction,
-                featherPx = state.featherPx,
-                dilatePx = state.dilatePx,
-                smoothMode = smoothMode
-            )
-        )
     }
 
     fun updatePlayhead(positionMs: Long) {
@@ -200,7 +174,6 @@ class EditorViewModel(
                 isViewingCleaned = false
             )
         }
-        syncShaderState()
     }
 
     fun selectVideoClip(selected: Boolean = !_uiState.value.isVideoSelected) {
@@ -283,7 +256,6 @@ class EditorViewModel(
 
     fun toggleErasePreview() {
         _uiState.update { it.copy(isErasePreviewEnabled = !it.isErasePreviewEnabled) }
-        syncShaderState()
     }
 
     fun toggleCleanedPreview() {
@@ -294,7 +266,6 @@ class EditorViewModel(
                 isCompareMode = false
             )
         }
-        syncShaderState()
     }
 
     fun toggleCompareMode() {
@@ -305,31 +276,29 @@ class EditorViewModel(
         }
         _uiState.update {
             it.copy(
-                isCompareMode = !it.isCompareMode,
-                isErasePreviewEnabled = true
+                toastMessage = if (backendStatus.value.isOnline) {
+                    "Tap Clean to process on Colab T4, then compare"
+                } else {
+                    "Connect Google Colab T4 and tap Clean to compare"
+                }
             )
         }
-        syncShaderState()
     }
 
     fun updateCompareSplit(fraction: Float) {
         _uiState.update { it.copy(compareSplitFraction = fraction.coerceIn(0.08f, 0.92f)) }
-        syncShaderState()
     }
 
     fun selectModel(model: EraseModelOption) {
         _uiState.update { it.copy(selectedModel = model) }
-        syncShaderState()
     }
 
     fun updateFeatherPx(value: Int) {
         _uiState.update { it.copy(featherPx = value.coerceIn(0, 24)) }
-        syncShaderState()
     }
 
     fun updateDilatePx(value: Int) {
         _uiState.update { it.copy(dilatePx = value.coerceIn(0, 20)) }
-        syncShaderState()
     }
 
     fun resetInpaintDefaults() {
@@ -340,7 +309,6 @@ class EditorViewModel(
                 dilatePx = 6
             )
         }
-        syncShaderState()
     }
 
     /**
@@ -371,7 +339,6 @@ class EditorViewModel(
                     toastMessage = null
                 )
             }
-            syncShaderState()
 
             repository.runAutoOcrScan(project) { progress, message ->
                 _uiState.update { it.copy(processingProgress = progress, processingStage = message) }
@@ -435,7 +402,6 @@ class EditorViewModel(
                         toastMessage = null
                     )
                 }
-                syncShaderState()
 
                 val detectResult = repository.runAutoOcrScan(project) { progress, stage ->
                     _uiState.update {
@@ -485,7 +451,6 @@ class EditorViewModel(
                     toastMessage = null
                 )
             }
-            syncShaderState()
 
             repository.cleanVideo(
                 project = project,
@@ -515,7 +480,6 @@ class EditorViewModel(
                         toastMessage = "Cleaned with Colab T4 · ${current.selectedModel.displayName}"
                     )
                 }
-                syncShaderState()
             }.onFailure { err ->
                 val needsColab = err is ColabRequiredException
                 _uiState.update {
@@ -574,7 +538,6 @@ class EditorViewModel(
                     isViewingCleaned = false
                 )
             }
-            syncShaderState()
         }
     }
 
@@ -595,7 +558,6 @@ class EditorViewModel(
                     toastMessage = "Corner watermark box added — drag to align"
                 )
             }
-            syncShaderState()
         }
     }
 
@@ -613,7 +575,6 @@ class EditorViewModel(
         _uiState.update { state ->
             state.copy(masks = state.masks.map { if (it.id == updated.id) updated else it })
         }
-        syncShaderState()
 
         viewModelScope.launch { repository.updateMask(updated) }
     }
@@ -627,7 +588,6 @@ class EditorViewModel(
         _uiState.update { state ->
             state.copy(masks = state.masks.map { if (it.id == updated.id) updated else it })
         }
-        syncShaderState()
 
         viewModelScope.launch { repository.updateMask(updated) }
     }

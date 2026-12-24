@@ -12,7 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,8 +69,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +96,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -102,7 +104,6 @@ import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.data.local.ColabConnectionState
 import com.example.data.local.TextMaskRegionEntity
-import com.example.media.InpaintGlEffect
 import com.example.ui.components.CleanedExportSheet
 import com.example.ui.components.ColabConnectSheet
 import com.example.ui.components.LiquidGlassCard
@@ -152,8 +153,14 @@ fun EditorScreen(
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_ALL
-            setVideoEffects(listOf(InpaintGlEffect(editorViewModel.shaderStateHolder)))
         }
+    }
+
+    // Track exact decoded video aspect ratio from ExoPlayer so mask boxes align 1:1 with rendered pixels
+    var playerVideoAspect by remember(project?.id) {
+        val fallbackW = (project?.width ?: 9).coerceAtLeast(1).toFloat()
+        val fallbackH = (project?.height ?: 16).coerceAtLeast(1).toFloat()
+        mutableFloatStateOf(fallbackW / fallbackH)
     }
 
     // Seamlessly switch playback between original clip and the cleaned MP4 returned from Colab T4
@@ -184,6 +191,15 @@ fun EditorScreen(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 editorViewModel.setPlaying(isPlaying)
             }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                    if (ratio.isFinite() && ratio > 0.05f && ratio < 20f) {
+                        playerVideoAspect = ratio
+                    }
+                }
+            }
         }
         exoPlayer.addListener(listener)
         onDispose {
@@ -200,7 +216,7 @@ fun EditorScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Keep playhead synced and loop cleanly within trimmed video boundaries
+    // 60fps playhead sync for frame-accurate box timing and clean trimmed-loop playback
     LaunchedEffect(exoPlayer, uiState.trimStartMs, uiState.trimEndMs, uiState.hasActiveTrim, uiState.isViewingCleaned) {
         while (true) {
             if (exoPlayer.isPlaying) {
@@ -218,22 +234,7 @@ fun EditorScreen(
                     editorViewModel.updatePlayhead(pos)
                 }
             }
-            delay(36L)
-        }
-    }
-
-    LaunchedEffect(
-        uiState.masks,
-        uiState.isErasePreviewEnabled,
-        uiState.isCompareMode,
-        uiState.compareSplitFraction,
-        uiState.featherPx,
-        uiState.dilatePx,
-        uiState.selectedModel
-    ) {
-        if (!exoPlayer.isPlaying && project != null) {
-            delay(32L)
-            exoPlayer.seekTo(exoPlayer.currentPosition)
+            delay(16L)
         }
     }
 
@@ -300,9 +301,7 @@ fun EditorScreen(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val videoW = (project?.width ?: 9).coerceAtLeast(1).toFloat()
-                    val videoH = (project?.height ?: 16).coerceAtLeast(1).toFloat()
-                    val videoAspect = videoW / videoH
+                    val videoAspect = playerVideoAspect.coerceIn(0.25f, 4f)
 
                     val containerW = maxWidth
                     val containerH = maxHeight
@@ -352,8 +351,8 @@ fun EditorScreen(
                                 }
                         )
 
-                        // Interactive spatial mask overlays (hidden when viewing final Cleaned output or processing)
-                        if (!uiState.isViewingCleaned && !uiState.isProcessing) {
+                        // Interactive spatial mask overlays (hidden when viewing Colab Cleaned output, processing, or hidden via eye toggle)
+                        if (!uiState.isViewingCleaned && !uiState.isProcessing && uiState.isErasePreviewEnabled) {
                             val density = LocalDensity.current
                             val stageWidthPx = with(density) { fittedW.toPx().coerceAtLeast(1f) }
                             val stageHeightPx = with(density) { fittedH.toPx().coerceAtLeast(1f) }
@@ -372,14 +371,6 @@ fun EditorScreen(
                                     onUpdateBounds = { l, t, r, b ->
                                         editorViewModel.updateMaskBounds(mask, l, t, r, b)
                                     }
-                                )
-                            }
-
-                            if (uiState.isCompareMode) {
-                                LiquidBeforeAfterOverlay(
-                                    splitFraction = uiState.compareSplitFraction,
-                                    stageWidthPx = stageWidthPx,
-                                    onDragSplit = editorViewModel::updateCompareSplit
                                 )
                             }
                         }
@@ -875,7 +866,7 @@ private fun EraseTuneSheet(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Inpaint Engine", style = MaterialTheme.typography.titleLarge, color = WarmPorcelain)
                     Text(
-                        text = if (isColabOnline) "Colab T4 GPU Connected · Live Shader Preview" else "Connect Colab T4 to render final video",
+                        text = if (isColabOnline) "Colab T4 GPU Connected · Server-Side AI" else "Connect Colab T4 to detect & clean video",
                         style = MonoBadgeStyle,
                         color = if (isColabOnline) SoftEmerald else ChampagneGold
                     )
@@ -987,8 +978,14 @@ private fun LiquidMaskOverlayBox(
     val density = LocalDensity.current
     val xPx = (mask.left * stageWidthPx).roundToInt()
     val yPx = (mask.top * stageHeightPx).roundToInt()
-    val widthDp = with(density) { ((mask.right - mask.left) * stageWidthPx).coerceAtLeast(36f).toDp() }
-    val heightDp = with(density) { ((mask.bottom - mask.top) * stageHeightPx).coerceAtLeast(28f).toDp() }
+    val rawWidthPx = ((mask.right - mask.left) * stageWidthPx).coerceAtLeast(48f)
+    val rawHeightPx = ((mask.bottom - mask.top) * stageHeightPx).coerceAtLeast(32f)
+    val widthDp = with(density) { rawWidthPx.toDp() }
+    val heightDp = with(density) { rawHeightPx.toDp() }
+
+    val latestMask by rememberUpdatedState(mask)
+    val latestSelect by rememberUpdatedState(onSelect)
+    val latestUpdateBounds by rememberUpdatedState(onUpdateBounds)
 
     val borderColor = when {
         !mask.isEnabled -> MutedMauve.copy(alpha = 0.65f)
@@ -996,121 +993,105 @@ private fun LiquidMaskOverlayBox(
         else -> ChampagneGold
     }
 
+    // 1. Movable Mask Box Body (keyed ONLY on mask.id + stage size so drag NEVER cancels!)
     Box(
         modifier = Modifier
             .offset { IntOffset(xPx, yPx) }
             .size(width = widthDp, height = heightDp)
             .clip(RoundedCornerShape(8.dp))
             .background(
-                if (mask.isEnabled) borderColor.copy(alpha = if (isSelected) 0.18f else 0.08f)
+                if (mask.isEnabled) borderColor.copy(alpha = if (isSelected) 0.20f else 0.10f)
                 else ObsidianNoir.copy(alpha = 0.25f)
             )
-            .border(if (isSelected) 2.dp else 1.2.dp, borderColor, RoundedCornerShape(8.dp))
+            .border(if (isSelected) 2.2.dp else 1.2.dp, borderColor, RoundedCornerShape(8.dp))
             .clickable(onClick = onSelect)
-            .pointerInput(mask.id, mask.left, mask.top, mask.right, mask.bottom) {
-                detectDragGestures { change, dragAmount ->
+            .pointerInput(mask.id, stageWidthPx, stageHeightPx) {
+                var anchorL = 0f
+                var anchorT = 0f
+                var anchorW = 0.2f
+                var anchorH = 0.1f
+                var accumDx = 0f
+                var accumDy = 0f
+                detectDragGestures(
+                    onDragStart = {
+                        latestSelect()
+                        val cur = latestMask
+                        anchorL = cur.left
+                        anchorT = cur.top
+                        anchorW = (cur.right - cur.left).coerceAtLeast(0.05f)
+                        anchorH = (cur.bottom - cur.top).coerceAtLeast(0.03f)
+                        accumDx = 0f
+                        accumDy = 0f
+                    }
+                ) { change, dragAmount ->
                     change.consume()
-                    val dx = dragAmount.x / stageWidthPx
-                    val dy = dragAmount.y / stageHeightPx
-                    val w = mask.right - mask.left
-                    val h = mask.bottom - mask.top
-                    val newL = (mask.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
-                    val newT = (mask.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
-                    onUpdateBounds(newL, newT, newL + w, newT + h)
+                    accumDx += dragAmount.x
+                    accumDy += dragAmount.y
+                    val dx = accumDx / stageWidthPx
+                    val dy = accumDy / stageHeightPx
+                    val newL = (anchorL + dx).coerceIn(0f, (1f - anchorW).coerceAtLeast(0f))
+                    val newT = (anchorT + dy).coerceIn(0f, (1f - anchorH).coerceAtLeast(0f))
+                    latestUpdateBounds(newL, newT, newL + anchorW, newT + anchorH)
                 }
             }
-    ) {
-        if (isSelected) {
+            .testTag("mask_overlay_box_${mask.id}")
+    )
+
+    // 2. Sibling 48dp Resize Handle anchored at bottom-right corner so thin subtitle boxes stay effortless to move AND resize
+    if (isSelected) {
+        val handleSizePx = with(density) { 48.dp.toPx() }
+        val handleX = ((xPx + rawWidthPx - handleSizePx * 0.58f)
+            .coerceIn(0f, (stageWidthPx - handleSizePx).coerceAtLeast(0f))).roundToInt()
+        val handleY = ((yPx + rawHeightPx - handleSizePx * 0.58f)
+            .coerceIn(0f, (stageHeightPx - handleSizePx).coerceAtLeast(0f))).roundToInt()
+
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(handleX, handleY) }
+                .size(48.dp)
+                .pointerInput(mask.id, stageWidthPx, stageHeightPx) {
+                    var anchorL = 0f
+                    var anchorT = 0f
+                    var anchorR = 0.5f
+                    var anchorB = 0.5f
+                    var accumDx = 0f
+                    var accumDy = 0f
+                    detectDragGestures(
+                        onDragStart = {
+                            val cur = latestMask
+                            anchorL = cur.left
+                            anchorT = cur.top
+                            anchorR = cur.right
+                            anchorB = cur.bottom
+                            accumDx = 0f
+                            accumDy = 0f
+                        }
+                    ) { change, dragAmount ->
+                        change.consume()
+                        accumDx += dragAmount.x
+                        accumDy += dragAmount.y
+                        val newR = (anchorR + accumDx / stageWidthPx).coerceIn(anchorL + 0.06f, 1f)
+                        val newB = (anchorB + accumDy / stageHeightPx).coerceIn(anchorT + 0.035f, 1f)
+                        latestUpdateBounds(anchorL, anchorT, newR, newB)
+                    }
+                }
+                .testTag("mask_resize_handle_${mask.id}"),
+            contentAlignment = Alignment.Center
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(topStart = 9.dp))
+                    .size(26.dp)
+                    .clip(CircleShape)
                     .background(borderColor)
-                    .pointerInput(mask.id, mask.left, mask.top, mask.right, mask.bottom) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            val dx = dragAmount.x / stageWidthPx
-                            val dy = dragAmount.y / stageHeightPx
-                            val newR = (mask.right + dx).coerceIn(mask.left + 0.06f, 1f)
-                            val newB = (mask.bottom + dy).coerceIn(mask.top + 0.04f, 1f)
-                            onUpdateBounds(mask.left, mask.top, newR, newB)
-                        }
-                    },
+                    .border(1.5.dp, ObsidianNoir, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.OpenInFull,
                     contentDescription = "Resize mask",
                     tint = ObsidianNoir,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(14.dp)
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun LiquidBeforeAfterOverlay(
-    splitFraction: Float,
-    stageWidthPx: Float,
-    onDragSplit: (Float) -> Unit
-) {
-    val lineX = (splitFraction * stageWidthPx).roundToInt()
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        Text(
-            text = "ORIGINAL",
-            style = MonoBadgeStyle,
-            color = WarmPorcelain,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(12.dp)
-                .clip(CircleShape)
-                .background(ObsidianNoir.copy(alpha = 0.72f))
-                .padding(horizontal = 9.dp, vertical = 3.dp)
-        )
-        Text(
-            text = "ERASED",
-            style = MonoBadgeStyle,
-            color = RoseBlush,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(12.dp)
-                .clip(CircleShape)
-                .background(ObsidianNoir.copy(alpha = 0.72f))
-                .padding(horizontal = 9.dp, vertical = 3.dp)
-        )
-
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(lineX - 24, 0) }
-                .width(48.dp)
-                .fillMaxHeight()
-                .pointerInput(stageWidthPx, splitFraction) {
-                    detectHorizontalDragGestures { change, dragAmount ->
-                        change.consume()
-                        val next = (splitFraction + dragAmount / stageWidthPx).coerceIn(0.08f, 0.92f)
-                        onDragSplit(next)
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .fillMaxHeight()
-                    .background(Brush.verticalGradient(listOf(RoseBlush, LiquidCrimson, RoseBlush)))
-            )
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(SmokedMaroon.copy(alpha = 0.92f))
-                    .border(2.dp, RoseBlush, CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.Compare, contentDescription = "Compare slider", tint = RoseBlush, modifier = Modifier.size(17.dp))
             }
         }
     }

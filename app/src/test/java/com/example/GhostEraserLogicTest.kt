@@ -4,51 +4,38 @@ import com.example.data.remote.ColabCommandProvider
 import com.example.data.remote.ColabLinkParser
 import com.example.ui.components.TimelineSnapEngine
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayOutputStream
-import java.util.Base64
-import java.util.zip.Inflater
 
 class GhostEraserLogicTest {
 
     @Test
-    fun colabCommand_isCompactShortLinedAndDecompressesCleanly() {
+    fun colabCommand_isCleanTwoLineGitHubRunner() {
         val cmd = ColabCommandProvider.COLAB_CELL_COMMAND
-        assertTrue("Command must stay well below 20k mobile paste limit", cmd.length < 12_000)
-        assertTrue("Every line should be <= 80 chars", cmd.lines().all { it.length <= 80 })
-        val b64 = cmd.substringAfter("'''\n").substringBefore("\n'''").replace("\n", "")
-        val compressed = Base64.getDecoder().decode(b64)
-        val inflater = Inflater()
-        inflater.setInput(compressed)
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(4096)
-        while (!inflater.finished()) {
-            val n = inflater.inflate(buf)
-            if (n <= 0) break
-            out.write(buf, 0, n)
-        }
-        inflater.end()
-        val pySource = out.toString("UTF-8")
-        assertTrue(pySource.contains("@app.get(\"/connect\""))
-        assertTrue(pySource.contains("target=\"_blank\""))
-        assertFalse(pySource.contains("target=\"_top\""))
-        assertTrue(pySource.contains("trim_start_ms"))
+        assertEquals(2, cmd.lines().size)
+        assertTrue(cmd.length < 250)
+        assertTrue(
+            cmd.contains(
+                "https://raw.githubusercontent.com/buildbyhammad/Ghost-Eraser-Mobile-App/main/backend/colab/ghosteraser_colab_server.py"
+            )
+        )
+        assertTrue(cmd.startsWith("import urllib.request\nexec("))
     }
 
     @Test
-    fun colabCommand_generatesTwoLineLoaderAndLaunchUrlForGitHubRepo() {
-        val repoUrl = "https://github.com/buildbyhammad/GhostEraser"
+    fun colabCommand_resolvesGitHubNotebookUrlAndCustomRepoCommand() {
+        val repoUrl = "https://github.com/buildbyhammad/Ghost-Eraser-Mobile-App.git"
         assertEquals(
-            "https://colab.research.google.com/github/buildbyhammad/GhostEraser/blob/main/backend/colab/GhostEraser_Colab_T4.ipynb",
+            "https://colab.research.google.com/github/buildbyhammad/Ghost-Eraser-Mobile-App/blob/main/backend/colab/GhostEraser_Colab_T4.ipynb",
             ColabCommandProvider.resolveColabLaunchUrl(repoUrl)
         )
-        val cmd = ColabCommandProvider.commandForNotebook(repoUrl)
-        assertEquals(2, cmd.lines().size)
-        assertTrue(cmd.contains("raw.githubusercontent.com/buildbyhammad/GhostEraser/main/backend/colab/ghosteraser_colab_server.py"))
+        assertEquals(ColabCommandProvider.COLAB_CELL_COMMAND, ColabCommandProvider.commandForNotebook(repoUrl))
+        assertEquals(
+            ColabCommandProvider.COLAB_CELL_COMMAND,
+            ColabCommandProvider.commandForNotebook("https://colab.research.google.com/drive/1QBiSIsZoIQ_ItCpw0zaLvWpWnbpKSu0P")
+        )
     }
 
     @Test
@@ -151,5 +138,38 @@ class GhostEraserLogicTest {
         val markers = listOf(1200L, 4800L)
         assertEquals(4800L, TimelineSnapEngine.findNearestMarker(4650L, markers, toleranceMs = 200L))
         assertNull(TimelineSnapEngine.findNearestMarker(2500L, markers, toleranceMs = 200L))
+    }
+
+    @Test
+    fun timelineTimeScale_expandsTimeToFramePrecisionWithoutChangingDuration() {
+        val durationMs = 20_000L
+        val viewportDp = 300f
+        val minDp = com.example.ui.components.TimelineTimeScale.minDpPerSec(viewportDp, durationMs)
+        val maxDp = com.example.ui.components.TimelineTimeScale.MAX_DP_PER_SEC
+        val fitWidth = com.example.ui.components.TimelineTimeScale.trackWidthDp(durationMs, minDp)
+        val frameWidth = com.example.ui.components.TimelineTimeScale.trackWidthDp(durationMs, maxDp)
+
+        assertTrue(fitWidth in 280f..300f)
+        assertTrue(frameWidth >= 7000f) // 20s * 360dp/s = 7200dp (12dp per 30fps frame)
+        assertEquals(0.1f, com.example.ui.components.TimelineTimeScale.computeMajorStepSec(720f), 0.001f)
+        assertEquals(3, com.example.ui.components.TimelineTimeScale.minorSubdivisions(0.1f))
+        assertEquals("1.2s", com.example.ui.components.TimelineTimeScale.formatRulerLabel(1.2f, 0.1f))
+    }
+
+    @Test
+    fun timelineTimeScale_anchorsPlayheadScreenPositionDuringPinchZoom() {
+        // Playhead at 5s of 10s video (frac = 0.5). Before zoom: leadPad=24, oldTrack=400, scroll=0 -> needle at screen X = 224.
+        // After zooming 3x to newTrack=1200 -> new needle content X = 624 -> scroll should become 400 so screen X stays 224!
+        val scroll = com.example.ui.components.TimelineTimeScale.anchoredScrollForZoom(
+            playheadMs = 5000L,
+            durationMs = 10000L,
+            leadPadPx = 24f,
+            oldTrackPx = 400f,
+            newTrackPx = 1200f,
+            currentScrollPx = 0f,
+            viewportWidthPx = 360f,
+            trailPadPx = 76f
+        )
+        assertEquals(400, scroll)
     }
 }

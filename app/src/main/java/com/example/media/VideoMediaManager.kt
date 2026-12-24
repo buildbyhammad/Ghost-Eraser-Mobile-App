@@ -20,30 +20,14 @@ import java.nio.ByteBuffer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
-import androidx.media3.common.MediaItem
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.EditedMediaItem
-import androidx.media3.transformer.Effects
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.ProgressHolder
-import androidx.media3.transformer.Transformer
-import com.example.data.local.TextMaskRegionEntity
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.sin
 
 data class VideoMetadata(
@@ -170,88 +154,6 @@ class VideoMediaManager(private val context: Context) {
             runCatching { retriever.release() }
         }
         result
-    }
-
-    @OptIn(UnstableApi::class)
-    suspend fun exportOnDeviceWithMedia3(
-        inputVideoPath: String,
-        masks: List<TextMaskRegionEntity>,
-        outputFile: File,
-        featherPx: Int = 9,
-        dilatePx: Int = 6,
-        smoothMode: Int = 0,
-        onProgress: (Float, String) -> Unit
-    ): Result<File> = withContext(Dispatchers.Main) {
-        runCatching {
-            if (outputFile.exists()) outputFile.delete()
-            outputFile.parentFile?.mkdirs()
-
-            val holder = InpaintShaderStateHolder(
-                InpaintShaderState(
-                    masks = masks.filter { it.isEnabled },
-                    isErasePreviewEnabled = true,
-                    isCompareMode = false,
-                    featherPx = featherPx,
-                    dilatePx = dilatePx,
-                    smoothMode = smoothMode
-                )
-            )
-            val glEffect = InpaintGlEffect(holder)
-            val mediaItem = MediaItem.fromUri(Uri.fromFile(File(inputVideoPath)))
-            val editedMediaItem = EditedMediaItem.Builder(mediaItem)
-                .setEffects(Effects(emptyList(), listOf(glEffect)))
-                .build()
-
-            onProgress(0.05f, "Starting GPU shader render...")
-
-            suspendCancellableCoroutine<File> { cont ->
-                val mainHandler = Handler(Looper.getMainLooper())
-                val progressHolder = ProgressHolder()
-                var finished = false
-
-                val listener = object : Transformer.Listener {
-                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        finished = true
-                        onProgress(1f, "Export complete")
-                        if (cont.isActive) cont.resume(outputFile)
-                    }
-
-                    override fun onError(
-                        composition: Composition,
-                        exportResult: ExportResult,
-                        exportException: ExportException
-                    ) {
-                        finished = true
-                        if (cont.isActive) cont.resumeWithException(exportException)
-                    }
-                }
-
-                val transformer = Transformer.Builder(context)
-                    .addListener(listener)
-                    .build()
-
-                val progressPoller = object : Runnable {
-                    override fun run() {
-                        if (finished || !cont.isActive) return
-                        val state = transformer.getProgress(progressHolder)
-                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            val fraction = (progressHolder.progress / 100f).coerceIn(0.05f, 0.98f)
-                            onProgress(fraction, "Rendering GPU shader ${(fraction * 100).toInt()}%...")
-                        }
-                        mainHandler.postDelayed(this, 160L)
-                    }
-                }
-
-                cont.invokeOnCancellation {
-                    finished = true
-                    mainHandler.removeCallbacks(progressPoller)
-                    mainHandler.post { runCatching { transformer.cancel() } }
-                }
-
-                transformer.start(editedMediaItem, outputFile.absolutePath)
-                mainHandler.postDelayed(progressPoller, 160L)
-            }
-        }
     }
 
     suspend fun saveExportToGallery(exportFile: File, title: String): Result<Uri> =
