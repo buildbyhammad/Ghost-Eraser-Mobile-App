@@ -1,7 +1,9 @@
 package com.example.data.repository
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import com.example.data.local.BridgePreferencesStore
 import com.example.data.local.ColabConnectionState
 import com.example.data.local.DownloadTaskEntity
@@ -16,6 +18,7 @@ import com.example.data.remote.BackendHealthState
 import com.example.data.remote.ColabLinkParser
 import com.example.data.remote.ExtractResponseDto
 import com.example.data.remote.GhostEraserBridgeClient
+import com.example.media.ColabProcessingService
 import com.example.media.IdmDownloadEngine
 import com.example.media.MediaSnifferParser
 import com.example.media.VideoMediaManager
@@ -28,6 +31,7 @@ import java.io.File
 class ColabRequiredException(message: String) : IllegalStateException(message)
 
 class StudioRepository(
+    private val appContext: Context,
     private val dao: GhostEraserDao,
     private val prefsStore: BridgePreferencesStore,
     private val mediaManager: VideoMediaManager,
@@ -271,16 +275,32 @@ class StudioRepository(
             throw ColabRequiredException("Connect Google Colab T4 to run RapidOCR text detection.")
         }
 
-        val detected = backendClient.runRemoteDetectJob(
-            endpoint = endpoint,
-            projectId = project.id,
-            videoFile = File(project.localVideoPath),
-            onProgress = onProgress
-        ).getOrElse { err ->
-            if (err.message == "UPDATE_COLAB_SCRIPT") {
-                throw IllegalStateException("Please copy and run the latest Colab command in your notebook.")
+        ColabProcessingService.start(appContext, "Scanning text on Colab T4...")
+        var lastNotifyAt = 0L
+        var lastPct = -1
+        val detected = try {
+            backendClient.runRemoteDetectJob(
+                endpoint = endpoint,
+                projectId = project.id,
+                videoFile = File(project.localVideoPath),
+                onProgress = { progress, stage ->
+                    onProgress(progress, stage)
+                    val now = SystemClock.elapsedRealtime()
+                    val pct = (progress * 100f).toInt()
+                    if (now - lastNotifyAt >= 600L || kotlin.math.abs(pct - lastPct) >= 5) {
+                        lastNotifyAt = now
+                        lastPct = pct
+                        ColabProcessingService.update(appContext, stage, progress)
+                    }
+                }
+            ).getOrElse { err ->
+                if (err.message == "UPDATE_COLAB_SCRIPT") {
+                    throw IllegalStateException("Please copy and run the latest Colab command in your notebook.")
+                }
+                throw err
             }
-            throw err
+        } finally {
+            ColabProcessingService.stop(appContext)
         }
 
         dao.deleteAutoMasksForProject(project.id)
@@ -339,18 +359,34 @@ class StudioRepository(
         }
 
         val outFile = mediaManager.createExportOutputFile(project.title)
-        val renderResult = backendClient.runRemoteEraseJob(
-            endpoint = endpoint,
-            videoFile = File(project.localVideoPath),
-            masks = masks,
-            outputFile = outFile,
-            modelName = modelName,
-            featherPx = featherPx,
-            dilatePx = dilatePx,
-            trimStartMs = trimStartMs,
-            trimEndMs = trimEndMs,
-            onProgress = onProgress
-        )
+        ColabProcessingService.start(appContext, "Cleaning video on Colab T4 GPU...")
+        var lastNotifyAt = 0L
+        var lastPct = -1
+        val renderResult = try {
+            backendClient.runRemoteEraseJob(
+                endpoint = endpoint,
+                videoFile = File(project.localVideoPath),
+                masks = masks,
+                outputFile = outFile,
+                modelName = modelName,
+                featherPx = featherPx,
+                dilatePx = dilatePx,
+                trimStartMs = trimStartMs,
+                trimEndMs = trimEndMs,
+                onProgress = { progress, stage ->
+                    onProgress(progress, stage)
+                    val now = SystemClock.elapsedRealtime()
+                    val pct = (progress * 100f).toInt()
+                    if (now - lastNotifyAt >= 600L || kotlin.math.abs(pct - lastPct) >= 5) {
+                        lastNotifyAt = now
+                        lastPct = pct
+                        ColabProcessingService.update(appContext, stage, progress)
+                    }
+                }
+            )
+        } finally {
+            ColabProcessingService.stop(appContext)
+        }
 
         return renderResult.mapCatching { file ->
             dao.updateExportedPath(project.id, file.absolutePath)

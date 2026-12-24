@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -18,11 +19,38 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+/**
+ * Caching DNS resolver that shields active Colab jobs from transient Android screen-off
+ * or Wi-Fi/cellular DNS stalls ("No address associated with hostname").
+ */
+internal class ResilientHostDns(
+    private val delegate: Dns = Dns.SYSTEM
+) : Dns {
+    private val cache = ConcurrentHashMap<String, List<InetAddress>>()
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        return try {
+            val resolved = delegate.lookup(hostname)
+            if (resolved.isNotEmpty()) {
+                cache[hostname] = resolved
+            }
+            resolved
+        } catch (ex: UnknownHostException) {
+            cache[hostname]?.takeIf { it.isNotEmpty() } ?: throw ex
+        }
+    }
+}
 
 class GhostEraserBridgeClient {
 
@@ -38,10 +66,15 @@ class GhostEraserBridgeClient {
         Types.newParameterizedType(List::class.java, MaskPayloadDto::class.java)
     )
 
+    private val resilientDns = ResilientHostDns()
+
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
+        .dns(resilientDns)
+        .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(5, TimeUnit.MINUTES)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -211,28 +244,45 @@ class GhostEraserBridgeClient {
             return@withContext Result.failure(IllegalStateException("Colab T4 detection unavailable"))
         }
         runCatching {
-            onProgress(0.08f, "Uploading clip to Colab T4...")
-            val multipart = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("video", videoFile.name, videoFile.asRequestBody("video/mp4".toMediaType()))
-                .build()
+            val videoSha = computeVideoSha256Prefix32(videoFile)
+            val alreadyCached = checkRemoteMediaCached(endpoint, videoSha)
+            if (alreadyCached) {
+                onProgress(0.08f, "Resuming cached clip on Colab T4...")
+            } else {
+                onProgress(0.08f, "Uploading clip to Colab T4...")
+            }
 
-            val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/detect")
-                .post(multipart)
-                .build()
+            val jobId = submitWithNetworkRetry(maxAttempts = 4, onRetry = { attempt ->
+                onProgress(0.08f, "Reconnecting to Colab T4 (attempt $attempt)...")
+            }) { useUploadFallback ->
+                val useCached = alreadyCached && !useUploadFallback
+                val mpBuilder = MultipartBody.Builder().setType(MultipartBody.FORM)
+                if (useCached) {
+                    mpBuilder.addFormDataPart("video_sha256", videoSha)
+                } else {
+                    mpBuilder.addFormDataPart("video", videoFile.name, videoFile.asRequestBody("video/mp4".toMediaType()))
+                }
+                val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/detect")
+                    .post(mpBuilder.build())
+                    .build()
 
-            val jobId = client.newCall(req).execute().use { resp ->
-                if (resp.code == 401) {
-                    throw IllegalStateException("Colab session key mismatch — reconnect Colab.")
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) {
+                        throw IllegalStateException("Colab session key mismatch — reconnect Colab.")
+                    }
+                    if (resp.code == 404) {
+                        if (useCached) throw RetryWithFullUploadException()
+                        throw IllegalStateException("UPDATE_COLAB_SCRIPT")
+                    }
+                    if (resp.code in TRANSIENT_HTTP_CODES) {
+                        throw IOException("Transient HTTP ${resp.code}")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Colab detection failed (HTTP ${resp.code})")
+                    }
+                    val created = jobAdapter.fromJson(resp.body?.string().orEmpty())
+                    created?.jobId ?: throw IllegalStateException(created?.error ?: "Missing detection job ID")
                 }
-                if (resp.code == 404) {
-                    throw IllegalStateException("UPDATE_COLAB_SCRIPT")
-                }
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Colab detection failed (HTTP ${resp.code})")
-                }
-                val created = jobAdapter.fromJson(resp.body?.string().orEmpty())
-                created?.jobId ?: throw IllegalStateException(created?.error ?: "Missing detection job ID")
             }
 
             val masksDto = pollDetectJobUntilReady(endpoint, jobId, onProgress)
@@ -297,31 +347,52 @@ class GhostEraserBridgeClient {
         }
 
         runCatching {
-            onProgress(0.08f, "Uploading to Colab T4...")
-            val multipart = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("video", videoFile.name, videoFile.asRequestBody("video/mp4".toMediaType()))
-                .addFormDataPart("masks_json", masksJson)
-                .addFormDataPart("model", modelName.lowercase())
-                .addFormDataPart("feather_px", featherPx.coerceIn(0, 30).toString())
-                .addFormDataPart("dilate_px", dilatePx.coerceIn(0, 24).toString())
-                .addFormDataPart("trim_start_ms", trimStartMs.coerceAtLeast(0L).toString())
-                .addFormDataPart("trim_end_ms", trimEndMs.coerceAtLeast(0L).toString())
-                .build()
+            val videoSha = computeVideoSha256Prefix32(videoFile)
+            val alreadyCached = checkRemoteMediaCached(endpoint, videoSha)
+            if (alreadyCached) {
+                onProgress(0.07f, "Resuming on Colab T4 (cached clip)...")
+            } else {
+                onProgress(0.07f, "Uploading clip to Colab T4...")
+            }
 
-            val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/erase")
-                .post(multipart)
-                .build()
+            val jobId = submitWithNetworkRetry(maxAttempts = 4, onRetry = { attempt ->
+                onProgress(0.07f, "Reconnecting upload (attempt $attempt)...")
+            }) { useUploadFallback ->
+                val useCached = alreadyCached && !useUploadFallback
+                val mpBuilder = MultipartBody.Builder().setType(MultipartBody.FORM)
+                if (useCached) {
+                    mpBuilder.addFormDataPart("video_sha256", videoSha)
+                } else {
+                    mpBuilder.addFormDataPart("video", videoFile.name, videoFile.asRequestBody("video/mp4".toMediaType()))
+                }
+                mpBuilder
+                    .addFormDataPart("masks_json", masksJson)
+                    .addFormDataPart("model", modelName.lowercase())
+                    .addFormDataPart("feather_px", featherPx.coerceIn(0, 30).toString())
+                    .addFormDataPart("dilate_px", dilatePx.coerceIn(0, 24).toString())
+                    .addFormDataPart("trim_start_ms", trimStartMs.coerceAtLeast(0L).toString())
+                    .addFormDataPart("trim_end_ms", trimEndMs.coerceAtLeast(0L).toString())
 
-            val jobId = client.newCall(req).execute().use { resp ->
-                if (resp.code == 401) {
-                    throw IllegalStateException("Session key expired — reconnect Colab.")
+                val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/erase")
+                    .post(mpBuilder.build())
+                    .build()
+
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) {
+                        throw IllegalStateException("Session key expired — reconnect Colab.")
+                    }
+                    if (resp.code == 404 && useCached) {
+                        throw RetryWithFullUploadException()
+                    }
+                    if (resp.code in TRANSIENT_HTTP_CODES) {
+                        throw IOException("Transient HTTP ${resp.code}")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Colab server responded HTTP ${resp.code}. Verify your cell is running.")
+                    }
+                    val created = jobAdapter.fromJson(resp.body?.string().orEmpty())
+                    created?.jobId ?: throw IllegalStateException(created?.error ?: "Missing job ID")
                 }
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Colab server responded HTTP ${resp.code}. Verify your cell is running.")
-                }
-                val created = jobAdapter.fromJson(resp.body?.string().orEmpty())
-                created?.jobId ?: throw IllegalStateException(created?.error ?: "Missing job ID")
             }
 
             val resultUrl = pollJobUntilReady(endpoint, jobId, onProgress)
@@ -336,26 +407,47 @@ class GhostEraserBridgeClient {
         onProgress: (Float, String) -> Unit
     ): List<MaskPayloadDto> = withContext(Dispatchers.IO) {
         val statusUrl = "${endpoint.baseUrl}/api/jobs/$jobId"
+        var consecutiveErrors = 0
+        var lastProgress = 0.12f
         while (isActive) {
-            val req = buildAuthedRequest(endpoint, statusUrl).get().build()
-            val status = client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Detection poll failed (HTTP ${resp.code})")
-                jobAdapter.fromJson(resp.body?.string().orEmpty())
-                    ?: throw IllegalStateException("Malformed detection status")
+            try {
+                val req = buildAuthedRequest(endpoint, statusUrl).get().build()
+                val status = client.newCall(req).execute().use { resp ->
+                    if (resp.code in TRANSIENT_HTTP_CODES) {
+                        throw IOException("Transient Colab tunnel HTTP ${resp.code}")
+                    }
+                    if (resp.code == 401) {
+                        throw IllegalStateException("Colab session key expired — reconnect Colab.")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Detection poll failed (HTTP ${resp.code})")
+                    }
+                    jobAdapter.fromJson(resp.body?.string().orEmpty())
+                        ?: throw IllegalStateException("Malformed detection status")
+                }
+                consecutiveErrors = 0
+                when (status.status?.lowercase()) {
+                    "done", "completed", "success" -> {
+                        onProgress(1f, status.stage ?: "Text detected")
+                        return@withContext status.masks.orEmpty()
+                    }
+                    "error", "failed" -> {
+                        throw IllegalStateException(status.error ?: "Colab text detection failed")
+                    }
+                    else -> {
+                        lastProgress = (status.progress ?: lastProgress).coerceIn(0.1f, 0.94f)
+                        onProgress(lastProgress, status.stage ?: "Scanning text on T4...")
+                    }
+                }
+                delay(850L)
+            } catch (ex: IOException) {
+                consecutiveErrors++
+                if (consecutiveErrors > MAX_POLL_RETRIES) {
+                    throw IllegalStateException("Lost connection to Colab after retries — tap Detect to resume from checkpoint.")
+                }
+                onProgress(lastProgress, "Reconnecting to Colab T4...")
+                delay((1200L * consecutiveErrors.coerceAtMost(4)).coerceAtMost(4000L))
             }
-            when (status.status?.lowercase()) {
-                "done", "completed", "success" -> {
-                    onProgress(1f, status.stage ?: "Text detected")
-                    return@withContext status.masks.orEmpty()
-                }
-                "error", "failed" -> {
-                    throw IllegalStateException(status.error ?: "Colab text detection failed")
-                }
-                else -> {
-                    onProgress((status.progress ?: 0.25f).coerceIn(0.1f, 0.94f), status.stage ?: "Scanning text on T4...")
-                }
-            }
-            delay(850L)
         }
         throw IllegalStateException("Detection cancelled")
     }
@@ -508,7 +600,7 @@ class GhostEraserBridgeClient {
     }
 
     // =========================================================================
-    // Colab T4 FastAPI Protocol
+    // Colab T4 FastAPI Protocol (Resilient Screen-Off Polling + Range Resume)
     // =========================================================================
 
     private suspend fun pollJobUntilReady(
@@ -517,66 +609,172 @@ class GhostEraserBridgeClient {
         onProgress: (Float, String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val statusUrl = "${endpoint.baseUrl}/api/jobs/$jobId"
+        var consecutiveErrors = 0
+        var lastProgress = 0.12f
         while (isActive) {
-            val req = buildAuthedRequest(endpoint, statusUrl).get().build()
-            val status = client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Job check failed (HTTP ${resp.code})")
+            try {
+                val req = buildAuthedRequest(endpoint, statusUrl).get().build()
+                val status = client.newCall(req).execute().use { resp ->
+                    if (resp.code in TRANSIENT_HTTP_CODES) {
+                        throw IOException("Transient Colab tunnel HTTP ${resp.code}")
+                    }
+                    if (resp.code == 401) {
+                        throw IllegalStateException("Session key expired — reconnect Colab.")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Job check failed (HTTP ${resp.code})")
+                    }
+                    jobAdapter.fromJson(resp.body?.string().orEmpty())
+                        ?: throw IllegalStateException("Malformed job status")
                 }
-                jobAdapter.fromJson(resp.body?.string().orEmpty())
-                    ?: throw IllegalStateException("Malformed job status")
+                consecutiveErrors = 0
+                when (status.status?.lowercase()) {
+                    "done", "completed", "success" -> {
+                        onProgress(0.92f, "Downloading cleaned video...")
+                        val dl = status.downloadUrl ?: "/api/jobs/$jobId/result"
+                        return@withContext if (dl.startsWith("http")) dl else "${endpoint.baseUrl}$dl"
+                    }
+                    "error", "failed" -> {
+                        throw IllegalStateException(status.error ?: "Colab cleaning failed")
+                    }
+                    else -> {
+                        lastProgress = (status.progress ?: lastProgress).coerceIn(0.08f, 0.90f)
+                        onProgress(lastProgress, status.stage ?: "Cleaning on T4 GPU...")
+                    }
+                }
+                delay(900L)
+            } catch (ex: IOException) {
+                consecutiveErrors++
+                if (consecutiveErrors > MAX_POLL_RETRIES) {
+                    throw IllegalStateException("Network interrupted — tap Clean to resume right from Colab's checkpoint.")
+                }
+                onProgress(lastProgress, "Reconnecting to Colab T4...")
+                delay((1200L * consecutiveErrors.coerceAtMost(4)).coerceAtMost(4000L))
             }
-            when (status.status?.lowercase()) {
-                "done", "completed", "success" -> {
-                    onProgress(0.92f, "Downloading cleaned video...")
-                    val dl = status.downloadUrl ?: "/api/jobs/$jobId/result"
-                    return@withContext if (dl.startsWith("http")) dl else "${endpoint.baseUrl}$dl"
-                }
-                "error", "failed" -> {
-                    throw IllegalStateException(status.error ?: "Colab cleaning failed")
-                }
-                else -> {
-                    onProgress((status.progress ?: 0.2f).coerceIn(0.08f, 0.89f), status.stage ?: "Cleaning on T4 GPU...")
-                }
-            }
-            delay(950L)
         }
         throw IllegalStateException("Cleaning cancelled")
     }
 
-    private fun downloadResultFile(
+    private suspend fun downloadResultFile(
         endpoint: ActiveBackendEndpoint,
         url: String,
         outputFile: File,
         onProgress: (Float, String) -> Unit,
         useGradioAuth: Boolean = false
     ) {
-        val req = (if (useGradioAuth) buildGradioRequest(endpoint, url) else buildAuthedRequest(endpoint, url))
-            .get()
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Download failed (HTTP ${resp.code})")
-            val body = resp.body ?: throw IllegalStateException("Empty video output")
-            val total = body.contentLength()
-            outputFile.parentFile?.mkdirs()
-            body.byteStream().use { input ->
-                FileOutputStream(outputFile).use { out ->
-                    val buf = ByteArray(16 * 1024)
-                    var readTotal = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n == -1) break
-                        out.write(buf, 0, n)
-                        readTotal += n
-                        if (total > 0L) {
-                            onProgress(0.92f + 0.07f * (readTotal.toFloat() / total.toFloat()), "Finalizing clean clip...")
+        outputFile.parentFile?.mkdirs()
+        val partFile = File(outputFile.parentFile, "${outputFile.name}.part")
+        if (partFile.exists()) partFile.delete()
+
+        var lastError: Exception? = null
+        for (attempt in 1..10) {
+            try {
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+                val reqBuilder = if (useGradioAuth) buildGradioRequest(endpoint, url) else buildAuthedRequest(endpoint, url)
+                if (existingBytes > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingBytes-")
+                }
+                client.newCall(reqBuilder.get().build()).execute().use { resp ->
+                    if (resp.code in TRANSIENT_HTTP_CODES) {
+                        throw IOException("Transient download HTTP ${resp.code}")
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("Download failed (HTTP ${resp.code})")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Empty video output")
+                    val appendMode = resp.code == 206 && existingBytes > 0L
+                    val remaining = body.contentLength()
+                    val total = if (remaining > 0L) (if (appendMode) existingBytes + remaining else remaining) else -1L
+                    var readTotal = if (appendMode) existingBytes else 0L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(partFile, appendMode).use { out ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                out.write(buf, 0, n)
+                                readTotal += n
+                                if (total > 0L) {
+                                    onProgress(
+                                        0.92f + 0.07f * (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                        "Downloading cleaned clip..."
+                                    )
+                                }
+                            }
+                            out.flush()
                         }
                     }
-                    out.flush()
                 }
+                if (outputFile.exists()) outputFile.delete()
+                if (!partFile.renameTo(outputFile)) {
+                    partFile.copyTo(outputFile, overwrite = true)
+                    partFile.delete()
+                }
+                return
+            } catch (ex: IOException) {
+                lastError = ex
+                if (attempt == 10) break
+                onProgress(0.93f, "Resuming download ($attempt/10)...")
+                delay(1500L * attempt.coerceAtMost(3))
             }
         }
+        throw IllegalStateException(
+            "Download interrupted — tap Clean to resume instantly without re-rendering (${lastError?.localizedMessage ?: "network error"})"
+        )
     }
+
+    private fun checkRemoteMediaCached(endpoint: ActiveBackendEndpoint, videoSha: String): Boolean {
+        return runCatching {
+            val bodyJson = JSONObject().put("video_sha256", videoSha).toString()
+            val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/media/check")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                JSONObject(resp.body?.string().orEmpty()).optBoolean("has_video", false)
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun <T> submitWithNetworkRetry(
+        maxAttempts: Int,
+        onRetry: (Int) -> Unit,
+        block: (useUploadFallback: Boolean) -> T
+    ): T {
+        var useUploadFallback = false
+        var lastErr: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                return block(useUploadFallback)
+            } catch (_: RetryWithFullUploadException) {
+                useUploadFallback = true
+            } catch (ex: IOException) {
+                lastErr = ex
+                if (attempt == maxAttempts) break
+                onRetry(attempt)
+                delay(1600L * attempt)
+            }
+        }
+        throw IllegalStateException(
+            "Could not reach Colab T4 — check your connection and tap again to resume (${lastErr?.localizedMessage ?: "network error"})"
+        )
+    }
+
+    private fun computeVideoSha256Prefix32(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    private class RetryWithFullUploadException : Exception()
 
     private fun buildAuthedRequest(endpoint: ActiveBackendEndpoint, url: String): Request.Builder {
         val builder = Request.Builder().url(url)
@@ -594,5 +792,10 @@ class GhostEraserBridgeClient {
             builder.header("X-HF-Authorization", bearer)
         }
         return builder
+    }
+
+    companion object {
+        private const val MAX_POLL_RETRIES = 60
+        private val TRANSIENT_HTTP_CODES = setOf(502, 503, 504, 520, 521, 522, 524, 530)
     }
 }

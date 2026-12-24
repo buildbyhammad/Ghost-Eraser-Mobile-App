@@ -172,4 +172,38 @@ class GhostEraserLogicTest {
         )
         assertEquals(400, scroll)
     }
+
+    @Test
+    fun resilientHostDns_fallsBackToCachedIpWhenScreenOffDnsFails() {
+        var shouldFail = false
+        val fakeIp = java.net.InetAddress.getByAddress("demo-t4.trycloudflare.com", byteArrayOf(104, 16, 1, 2))
+        val dns = com.example.data.remote.ResilientHostDns(
+            delegate = object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    if (shouldFail) throw java.net.UnknownHostException("No address associated with hostname: $hostname")
+                    return listOf(fakeIp)
+                }
+            }
+        )
+
+        val initial = dns.lookup("demo-t4.trycloudflare.com")
+        assertEquals(listOf(fakeIp), initial)
+
+        // Simulate Android screen-off DNS drop
+        shouldFail = true
+        val fallback = dns.lookup("demo-t4.trycloudflare.com")
+        assertEquals(listOf(fakeIp), fallback)
+    }
+
+    @Test(expected = java.net.UnknownHostException::class)
+    fun resilientHostDns_rethrowsWhenHostWasNeverResolved() {
+        val dns = com.example.data.remote.ResilientHostDns(
+            delegate = object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    throw java.net.UnknownHostException("No address associated with hostname: $hostname")
+                }
+            }
+        )
+        dns.lookup("never-seen.trycloudflare.com")
+    }
 }

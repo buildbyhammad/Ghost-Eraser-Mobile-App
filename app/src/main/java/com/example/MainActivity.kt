@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
         val dao = GhostEraserDatabase.getInstance(appCtx).ghostEraserDao()
         val mediaManager = VideoMediaManager(appCtx)
         StudioRepository(
+            appContext = appCtx,
             dao = dao,
             prefsStore = BridgePreferencesStore(appCtx),
             mediaManager = mediaManager,

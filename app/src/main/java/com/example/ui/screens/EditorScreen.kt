@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -140,6 +141,7 @@ fun EditorScreen(
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val uiState by editorViewModel.uiState.collectAsStateWithLifecycle()
@@ -147,6 +149,12 @@ fun EditorScreen(
     val hubUiState by hubViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showTuneSheet by remember { mutableStateOf(false) }
+
+    // Keep display awake while Colab T4 is actively cleaning or scanning so Android doesn't sleep sockets
+    DisposableEffect(view, uiState.isProcessing) {
+        view.keepScreenOn = uiState.isProcessing
+        onDispose { view.keepScreenOn = false }
+    }
 
     val project = uiState.project
 
