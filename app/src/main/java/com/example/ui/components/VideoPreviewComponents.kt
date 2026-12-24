@@ -91,12 +91,14 @@ import com.example.ui.theme.RoseBlush
 import com.example.ui.theme.SmokedMaroon
 import com.example.ui.theme.SoftEmerald
 import com.example.ui.theme.WarmPorcelain
+import coil.compose.AsyncImage
+import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.delay
 import java.io.File
 
 /**
- * TikTok / Instagram Reels-style full-screen vertical video preview overlay.
- * Plays sniffed or pasted video streams directly using live session headers,
+ * TikTok / Instagram Reels / YouTube Shorts-style full-screen vertical video preview overlay.
+ * Plays direct streams or shows crisp HD poster for Colab-muxed streams (e.g. YouTube 1080p DASH),
  * lets the user switch between detected resolutions/sizes/formats, and downloads
  * directly to Clip Vault + Gallery (Movies/Ghosteraser).
  */
@@ -105,55 +107,65 @@ import java.io.File
 fun FullScreenStreamPreviewDialog(
     candidates: List<SniffedMediaCandidate>,
     selectedCandidate: SniffedMediaCandidate,
+    isPreparingDownload: Boolean = false,
     onSelectCandidate: (SniffedMediaCandidate) -> Unit,
     onDownloadSelected: (SniffedMediaCandidate) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var isPlaying by remember { mutableStateOf(true) }
-    var isBuffering by remember { mutableStateOf(true) }
+    val canStreamDirectly = !selectedCandidate.requiresColabDownload && selectedCandidate.url.startsWith("http")
+    var isPlaying by remember { mutableStateOf(canStreamDirectly) }
+    var isBuffering by remember { mutableStateOf(canStreamDirectly) }
     var isMuted by remember { mutableStateOf(false) }
 
-    val exoPlayer = remember(selectedCandidate.url) {
-        val headers = buildMap {
-            if (selectedCandidate.referer.isNotBlank()) put("Referer", selectedCandidate.referer)
-            if (selectedCandidate.cookieHeader.isNotBlank()) put("Cookie", selectedCandidate.cookieHeader)
-        }
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(selectedCandidate.userAgent.ifBlank { MediaSnifferParser.MOBILE_CHROME_UA })
-            .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(headers)
-
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
-            .build()
-            .apply {
-                repeatMode = Player.REPEAT_MODE_ONE
-                setMediaItem(MediaItem.fromUri(selectedCandidate.url))
-                prepare()
-                playWhenReady = true
+    val exoPlayer = remember(selectedCandidate.url, canStreamDirectly) {
+        if (!canStreamDirectly) {
+            null
+        } else {
+            val headers = buildMap {
+                if (selectedCandidate.referer.isNotBlank()) put("Referer", selectedCandidate.referer)
+                if (selectedCandidate.cookieHeader.isNotBlank()) put("Cookie", selectedCandidate.cookieHeader)
             }
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setUserAgent(selectedCandidate.userAgent.ifBlank { MediaSnifferParser.MOBILE_CHROME_UA })
+                .setAllowCrossProtocolRedirects(true)
+                .setDefaultRequestProperties(headers)
+
+            ExoPlayer.Builder(context)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+                .build()
+                .apply {
+                    repeatMode = Player.REPEAT_MODE_ONE
+                    setMediaItem(MediaItem.fromUri(selectedCandidate.url))
+                    prepare()
+                    playWhenReady = true
+                }
+        }
     }
 
     DisposableEffect(exoPlayer) {
-        val listener = object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-            }
+        if (exoPlayer == null) {
+            onDispose { }
+        } else {
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    isBuffering = playbackState == Player.STATE_BUFFERING
+                }
 
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                }
             }
-        }
-        exoPlayer.addListener(listener)
-        onDispose {
-            exoPlayer.removeListener(listener)
-            exoPlayer.release()
+            exoPlayer.addListener(listener)
+            onDispose {
+                exoPlayer.removeListener(listener)
+                exoPlayer.release()
+            }
         }
     }
 
     LaunchedEffect(isMuted, exoPlayer) {
-        exoPlayer.volume = if (isMuted) 0f else 1f
+        exoPlayer?.volume = if (isMuted) 0f else 1f
     }
 
     Dialog(
@@ -168,38 +180,73 @@ fun FullScreenStreamPreviewDialog(
                 .fillMaxSize()
                 .background(ObsidianNoir)
         ) {
-            // Edge-to-edge Media3 Player
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
+            if (exoPlayer != null) {
+                // Edge-to-edge Media3 Player
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setShutterBackgroundColor(android.graphics.Color.parseColor("#070506"))
+                            player = exoPlayer
+                        }
+                    },
+                    update = { view ->
+                        if (view.player !== exoPlayer) {
+                            view.player = exoPlayer
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                            } else {
+                                exoPlayer.play()
+                            }
+                        }
+                )
+            } else {
+                // Crisp HD Poster Preview for Colab-muxed streams (YouTube Shorts 1080p, DASH video+audio)
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (selectedCandidate.thumbnailUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = selectedCandidate.thumbnailUrl,
+                            contentDescription = selectedCandidate.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.parseColor("#070506"))
-                        player = exoPlayer
                     }
-                },
-                update = { view ->
-                    if (view.player !== exoPlayer) {
-                        view.player = exoPlayer
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
+                    LiquidGlassCard(
+                        cornerRadius = 24.dp,
+                        elevated = true,
+                        accentTint = SoftEmerald,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
                     ) {
-                        if (exoPlayer.isPlaying) {
-                            exoPlayer.pause()
-                        } else {
-                            exoPlayer.play()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = SoftEmerald, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Colab HD Video + Audio Ready",
+                                style = MonoBadgeStyle,
+                                color = WarmPorcelain
+                            )
                         }
                     }
-            )
+                }
+            }
 
             // Subtle top & bottom obsidian gradients for crisp readability
             Box(
@@ -226,35 +273,37 @@ fun FullScreenStreamPreviewDialog(
             )
 
             // Center Buffering or Play/Pause Indicator
-            if (isBuffering) {
-                CircularProgressIndicator(
-                    color = RoseBlush,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .align(Alignment.Center)
-                )
-            } else {
-                AnimatedVisibility(
-                    visible = !isPlaying,
-                    enter = fadeIn() + scaleIn(initialScale = 0.85f),
-                    exit = fadeOut() + scaleOut(targetScale = 0.85f),
-                    modifier = Modifier.align(Alignment.Center)
-                ) {
-                    Box(
+            if (exoPlayer != null) {
+                if (isBuffering) {
+                    CircularProgressIndicator(
+                        color = RoseBlush,
+                        strokeWidth = 3.dp,
                         modifier = Modifier
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(SmokedMaroon.copy(alpha = 0.78f))
-                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
-                        contentAlignment = Alignment.Center
+                            .size(44.dp)
+                            .align(Alignment.Center)
+                    )
+                } else {
+                    AnimatedVisibility(
+                        visible = !isPlaying,
+                        enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                        exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                        modifier = Modifier.align(Alignment.Center)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Resume preview",
-                            tint = WarmPorcelain,
-                            modifier = Modifier.size(38.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(72.dp)
+                                .clip(CircleShape)
+                                .background(SmokedMaroon.copy(alpha = 0.78f))
+                                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Resume preview",
+                                tint = WarmPorcelain,
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -381,27 +430,41 @@ fun FullScreenStreamPreviewDialog(
 
                 LiquidGlassPrimaryButton(
                     onClick = { onDownloadSelected(selectedCandidate) },
+                    enabled = !isPreparingDownload,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("fullscreen_download_button")
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = buildString {
-                            append("Download ")
-                            append(selectedCandidate.qualityLabel)
-                            if (selectedCandidate.estimatedBytes > 0L) {
-                                append(" (${formatPreviewSize(selectedCandidate.estimatedBytes)})")
-                            }
-                            append(" to Ghosteraser")
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = OnCrimson,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (isPreparingDownload) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = OnCrimson, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = "Preparing ${selectedCandidate.qualityLabel} MP4 on Colab...",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = OnCrimson,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = buildString {
+                                append("Download ")
+                                append(selectedCandidate.qualityLabel)
+                                if (selectedCandidate.estimatedBytes > 0L) {
+                                    append(" (${formatPreviewSize(selectedCandidate.estimatedBytes)})")
+                                }
+                                append(" to Ghosteraser")
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = OnCrimson,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

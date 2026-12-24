@@ -32,14 +32,18 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class IdmDownloadEngine(
     private val dao: GhostEraserDao,
-    private val mediaManager: VideoMediaManager
+    private val mediaManager: VideoMediaManager,
+    private val colabAuthProvider: suspend () -> Pair<String, String> = { "" to "" }
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
 
     private val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .dns(com.example.data.remote.ResilientHostDns())
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -442,7 +446,7 @@ class IdmDownloadEngine(
         }
     }
 
-    private fun fetchText(url: String, task: DownloadTaskEntity): String {
+    private suspend fun fetchText(url: String, task: DownloadTaskEntity): String {
         val req = buildHeaderRequest(task.copy(mediaUrl = url)).get().build()
         okHttp.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Failed to fetch playlist (HTTP ${resp.code})")
@@ -464,7 +468,7 @@ class IdmDownloadEngine(
         val contentType: String = ""
     )
 
-    private fun probeRemoteStream(task: DownloadTaskEntity): StreamProbe {
+    private suspend fun probeRemoteStream(task: DownloadTaskEntity): StreamProbe {
         return runCatching {
             val headReq = buildHeaderRequest(task).head().build()
             okHttp.newCall(headReq).execute().use { resp ->
@@ -485,7 +489,7 @@ class IdmDownloadEngine(
         }.getOrDefault(StreamProbe(-1L, false, ""))
     }
 
-    private fun buildHeaderRequest(task: DownloadTaskEntity): Request.Builder {
+    private suspend fun buildHeaderRequest(task: DownloadTaskEntity): Request.Builder {
         val builder = Request.Builder()
             .url(task.mediaUrl)
             .header("User-Agent", task.userAgent.ifBlank { MediaSnifferParser.MOBILE_CHROME_UA })
@@ -495,6 +499,10 @@ class IdmDownloadEngine(
         }
         if (task.cookieHeader.isNotBlank()) {
             builder.header("Cookie", task.cookieHeader)
+        }
+        val (colabBase, colabKey) = runCatching { colabAuthProvider() }.getOrDefault("" to "")
+        if (colabBase.isNotBlank() && colabKey.isNotBlank() && task.mediaUrl.startsWith(colabBase, ignoreCase = true)) {
+            builder.header("X-API-Key", colabKey)
         }
         return builder
     }

@@ -47,9 +47,10 @@ if HAS_NVIDIA and not _torch_cuda_ok:
         "--index-url", "https://download.pytorch.org/whl/cu124", "torch", "torchvision",
     ])
 
-# Install core API + video + GPU ONNX Runtime for RapidOCR
-_pkgs = ["fastapi", "uvicorn", "python-multipart", "opencv-python-headless", "yt-dlp", "rapidocr-onnxruntime"]
+# Install core API + video + latest yt-dlp (critical for YouTube Shorts/IG/TikTok) + GPU ONNX Runtime
+_pkgs = ["fastapi", "uvicorn", "python-multipart", "opencv-python-headless", "rapidocr-onnxruntime"]
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + _pkgs)
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "yt-dlp"])
 
 if HAS_NVIDIA:
     try:
@@ -212,7 +213,8 @@ CACHE_ROOT = Path("/content/ghosteraser_cache").resolve()
 MEDIA_DIR = CACHE_ROOT / "media"
 DETECT_DIR = CACHE_ROOT / "detect"
 ERASE_DIR = CACHE_ROOT / "erase"
-for _d in (MEDIA_DIR, DETECT_DIR, ERASE_DIR):
+DOWNLOADS_DIR = CACHE_ROOT / "downloads"
+for _d in (MEDIA_DIR, DETECT_DIR, ERASE_DIR, DOWNLOADS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 SESSION_KEY = os.environ.get("GHOSTERASER_API_KEY", "").strip() or secrets.token_urlsafe(18)
@@ -619,7 +621,9 @@ def inpaint_frames_batch(frames_bgr: list, masks_u8: list, model_name: str, fpx:
     # Big-LaMa Batched Native-Resolution GPU Path
     dk = max(1, int(dpx)) * 2 + 1
     d_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk)) if dpx > 0 else None
-    rim_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    # Scale Big-LaMa inpaint rim with feather_px so Edge Feather genuinely blends inpainted pixels across the full feather width!
+    feather_rim = max(2, int(round(fpx * 0.65))) if fpx > 0 else 0
+    rim_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_rim * 2 + 1, feather_rim * 2 + 1)) if feather_rim > 0 else None
     pad = max(72, int(dpx) + int(fpx) + 48)
 
     patch_imgs_512 = []
@@ -672,8 +676,8 @@ def inpaint_frames_batch(frames_bgr: list, masks_u8: list, model_name: str, fpx:
                     ).astype(np.uint8)
                     continue
 
-                # Feed tight core (+2px micro-safety rim) into Big-LaMa so max background texture is preserved!
-                lama_msk = cv2.dilate(sub_core, rim_kernel, iterations=1)
+                # Feed core + feather shoulder into Big-LaMa so both Mask Expand and Edge Feather produce true smooth transitions!
+                lama_msk = cv2.dilate(sub_core, rim_kernel, iterations=1) if rim_kernel is not None else sub_core
                 if side != 512:
                     i5 = cv2.resize(cv2.cvtColor(sub_img, cv2.COLOR_BGR2RGB), (512, 512), interpolation=cv2.INTER_AREA)
                     m5 = cv2.resize(lama_msk, (512, 512), interpolation=cv2.INTER_NEAREST)
@@ -1103,7 +1107,8 @@ def erase_worker(jid: str, video_sha: str, ip: Path, masks: list, model_name: st
 
         _log(
             f"[Erase {jid[:8]}] Starting {model_name.upper()} on {GPU_NAME} "
-            f"(batch={GPU_BATCH_SIZE}, fp16={USE_FP16_LAMA}, nvenc={USE_NVENC}, resume={resume_from_frame}/{tot})"
+            f"(expand={dpx}px, feather={fpx}px, masks={len(masks)}, batch={GPU_BATCH_SIZE}, "
+            f"fp16={USE_FP16_LAMA}, nvenc={USE_NVENC}, resume={resume_from_frame}/{tot})"
         )
 
         w, h = 0, 0
@@ -1142,6 +1147,7 @@ def erase_worker(jid: str, video_sha: str, ip: Path, masks: list, model_name: st
                     seg_idx += 1
                     _atomic_write_json(state_file, {
                         "job_id": jid, "video_sha": video_sha, "status": "processing",
+                        "settings": {"model": model_name, "feather_px": fpx, "dilate_px": dpx},
                         "segments": segments, "completed_frames": processed_total, "total_frames": tot,
                     })
 
@@ -1155,12 +1161,12 @@ def erase_worker(jid: str, video_sha: str, ip: Path, masks: list, model_name: st
             gpu_tag = "T4 GPU" if USE_CUDA else "CPU"
             JOBS[jid] = {
                 "job_id": jid, "status": "processing", "progress": prog,
-                "stage": f"{gpu_tag} {model_name.upper()} · {processed_total}/{tot} ({cur_fps:.1f} fps)",
+                "stage": f"{gpu_tag} {model_name.upper()} · Fth {fpx}px · Exp {dpx}px · {processed_total}/{tot} ({cur_fps:.1f} fps)",
             }
             pct = int(prog * 100)
             if pct >= last_log_pct + 12:
                 last_log_pct = pct
-                _log(f"[Erase {jid[:8]}] {processed_total}/{tot} ({pct}%) · {cur_fps:.1f} fps · bs={GPU_BATCH_SIZE} · {_query_nvidia_smi()}")
+                _log(f"[Erase {jid[:8]}] {processed_total}/{tot} ({pct}%) · {cur_fps:.1f} fps · bs={GPU_BATCH_SIZE} · fth={fpx} exp={dpx} · {_query_nvidia_smi()}")
 
         while True:
             item = prefetch_q.get()
@@ -1314,8 +1320,134 @@ else{{document.execCommand("copy");b.innerText="Copied!";}}}}</script></div>"""
 class ExtReq(BaseModel):
     url: str
 
+class ExtDownloadReq(BaseModel):
+    url: str
+    format_id: str = ""
+
 class CheckReq(BaseModel):
     video_sha256: str
+
+_FMT_ID_RE = re.compile(r"^[a-zA-Z0-9_+./:*\[\]=,-]{0,80}$")
+
+def _is_youtube_url(u: str) -> bool:
+    lu = u.lower()
+    return ("youtube.com" in lu) or ("youtu.be" in lu)
+
+def _ytdlp_client_variants(su: str):
+    """Return ordered yt-dlp arg profiles; YouTube Shorts/Watch use mobile player clients first to avoid datacenter IP blocks."""
+    if _is_youtube_url(su):
+        return [
+            ["--extractor-args", "youtube:player_client=android,ios,mweb"],
+            ["--extractor-args", "youtube:player_client=tv_embedded,web_creator"],
+            [],
+        ]
+    return [[]]
+
+def _ytdlp_extract_info(su: str) -> dict:
+    last_err = ""
+    for extra in _ytdlp_client_variants(su):
+        cmd = ["yt-dlp", "--no-playlist", "--dump-single-json", "--no-warnings", "--no-check-certificates"] + extra + ["--", su]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=55)
+            if p.returncode == 0 and p.stdout.strip():
+                return json.loads(p.stdout)
+            last_err = (p.stderr or p.stdout or "").strip()[-240:]
+        except subprocess.TimeoutExpired:
+            last_err = "yt-dlp timed out"
+        except Exception as exc:
+            last_err = str(exc)
+    raise HTTPException(422, f"Extract failed: {last_err or 'Unsupported or private video'}")
+
+def _quality_label_for_height(h: int) -> str:
+    if h >= 2160:
+        return "4K UHD"
+    if h >= 1440:
+        return "1440p QHD"
+    if h >= 1080:
+        return "1080p HD"
+    if h >= 720:
+        return "720p HD"
+    if h >= 480:
+        return "480p SD"
+    if h >= 360:
+        return "360p"
+    return f"{h}p" if h > 0 else "Best HD"
+
+def _build_extract_formats(info: dict, su: str):
+    """Build clean deduplicated quality options (1080p, 720p, 480p, 360p) + whether Colab ffmpeg muxing is needed."""
+    is_yt = _is_youtube_url(su) or "youtube" in str(info.get("extractor") or "").lower()
+    raw_formats = info.get("formats") or []
+    duration_s = float(info.get("duration") or 0.0)
+
+    # Pick best audio size estimate for DASH merged size calculation
+    audio_candidates = [
+        f for f in raw_formats
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
+    ]
+    best_audio_bytes = 0
+    if audio_candidates:
+        audio_candidates.sort(key=lambda x: float(x.get("abr") or x.get("tbr") or 0.0))
+        ba = audio_candidates[-1]
+        best_audio_bytes = int(ba.get("filesize") or ba.get("filesize_approx") or (float(ba.get("abr") or 128.0) * 125.0 * duration_s))
+
+    # Progressive streams (both video + audio in one URL)
+    prog_streams = [
+        f for f in raw_formats
+        if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+    ]
+    # All video streams (including 1080p/4K DASH video-only streams that Colab merges with audio!)
+    video_streams = [
+        f for f in raw_formats
+        if f.get("vcodec") not in (None, "none") and int(f.get("height") or 0) > 0
+    ]
+
+    by_tier = {}
+    for f in video_streams:
+        w = int(f.get("width") or 0)
+        h = int(f.get("height") or 0)
+        short_edge = min(w, h) if (w > 0 and h > 0) else h
+        tier = 2160 if short_edge >= 2160 else 1440 if short_edge >= 1440 else 1080 if short_edge >= 1080 else 720 if short_edge >= 720 else 480 if short_edge >= 480 else 360 if short_edge >= 360 else short_edge
+        is_prog = f.get("acodec") not in (None, "none")
+        est_sz = int(f.get("filesize") or f.get("filesize_approx") or (float(f.get("tbr") or 0.0) * 125.0 * duration_s))
+        if not is_prog and est_sz > 0:
+            est_sz += best_audio_bytes
+        score = (2 if f.get("ext") == "mp4" else 1, 1 if is_prog else 0, float(f.get("tbr") or 0.0), est_sz)
+        prev = by_tier.get(tier)
+        if prev is None or score > prev[0]:
+            fmt_id = f"bv*[height<={max(h, w)}]+ba/b[height<={max(h, w)}]/best" if is_yt else (
+                str(f.get("format_id") or "") if is_prog else f"{f.get('format_id')}+bestaudio/best"
+            )
+            by_tier[tier] = (score, {
+                "format_id": fmt_id,
+                "quality_label": _quality_label_for_height(tier),
+                "format_label": "MP4",
+                "estimated_bytes": max(0, est_sz),
+                "media_url": f.get("url") if (is_prog and not is_yt) else "",
+                "needs_colab_download": True if (is_yt or not is_prog) else False,
+            })
+
+    out_formats = [item[1] for _, item in sorted(by_tier.items(), key=lambda kv: kv[0], reverse=True)][:5]
+    if not out_formats:
+        direct_url = info.get("url") or (prog_streams[-1]["url"] if prog_streams else "")
+        out_formats = [{
+            "format_id": "bestvideo+bestaudio/best" if is_yt else "best[ext=mp4]/best",
+            "quality_label": "Best HD",
+            "format_label": "MP4",
+            "estimated_bytes": int(info.get("filesize") or info.get("filesize_approx") or 0),
+            "media_url": "" if is_yt else direct_url,
+            "needs_colab_download": True if (is_yt or not direct_url) else False,
+        }]
+
+    # Choose a safe preview / fallback direct URL (non-YouTube progressive or best direct stream)
+    fallback_direct = ""
+    if not is_yt:
+        if info.get("url"):
+            fallback_direct = info["url"]
+        elif prog_streams:
+            mp4_prog = [p for p in prog_streams if p.get("ext") == "mp4"]
+            fallback_direct = (mp4_prog[-1] if mp4_prog else prog_streams[-1]).get("url") or ""
+
+    return out_formats, fallback_direct, is_yt
 
 @app.get("/health")
 def health():
@@ -1329,7 +1461,7 @@ def health():
         "ocr_gpu": OCR_ON_GPU,
         "nvenc": USE_NVENC,
         "engine": "GhostEraser Batched T4 Big-LaMa + RapidOCR",
-        "capabilities": ["detect", "erase", "extract", "models", "feather", "trim", "resume", "dedup"],
+        "capabilities": ["detect", "erase", "extract", "extract_download", "models", "feather", "trim", "resume", "dedup"],
     }
 
 @app.get("/connect", response_class=HTMLResponse)
@@ -1366,23 +1498,109 @@ def check_media(req: CheckReq):
 @app.post("/api/extract", dependencies=[Depends(verify)])
 def extract(req: ExtReq):
     su = valid_url(req.url)
-    _log(f"Extracting video URL via yt-dlp: {su[:80]}")
-    p = subprocess.run(["yt-dlp", "--no-playlist", "-f", "best[ext=mp4]/best",
-                        "--dump-single-json", "--no-warnings", "--", su],
-                       capture_output=True, text=True, timeout=45)
-    if p.returncode != 0 or not p.stdout.strip():
-        raise HTTPException(422, "Extract failed")
-    info = json.loads(p.stdout)
-    d = info.get("url")
-    if not d:
-        mp4s = [f for f in (info.get("formats") or [])
-                if f.get("url") and f.get("ext") == "mp4" and f.get("vcodec") != "none"]
-        if mp4s:
-            d = mp4s[-1]["url"]
-    if not d:
-        raise HTTPException(422, "No stream")
-    return {"title": info.get("title") or "Video", "media_url": d,
-            "headers": info.get("http_headers") or {}, "ext": info.get("ext") or "mp4"}
+    _log(f"[Extract] Probing universal video URL via yt-dlp: {su[:90]}")
+    info = _ytdlp_extract_info(su)
+    formats, fallback_direct, is_yt = _build_extract_formats(info, su)
+    needs_colab = is_yt or not bool(fallback_direct) or all(f.get("needs_colab_download") for f in formats)
+    title = (info.get("title") or "Video").strip()[:100]
+    _log(f"[Extract] Ready: '{title}' · {len(formats)} quality option(s) · colab_mux={needs_colab}")
+    return {
+        "title": title,
+        "media_url": fallback_direct,
+        "webpage_url": info.get("webpage_url") or su,
+        "thumbnail_url": info.get("thumbnail") or "",
+        "headers": info.get("http_headers") or {},
+        "ext": "mp4",
+        "needs_colab_download": needs_colab,
+        "formats": formats,
+    }
+
+@app.post("/api/extract/download", dependencies=[Depends(verify)])
+def extract_download(req: ExtDownloadReq):
+    """
+    Universal server-side HD downloader & FFmpeg MP4 muxer (YouTube Shorts, YouTube, TikTok, IG, Reddit, X, 1000+ sites).
+    Downloads video+audio on Colab's gigabit network, merges into faststart MP4, and serves it over the authenticated tunnel!
+    """
+    su = valid_url(req.url)
+    fmt = (req.format_id or "").strip()
+    if fmt and not _FMT_ID_RE.match(fmt):
+        raise HTTPException(400, "Invalid format selector")
+    selector = fmt or "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/best"
+
+    dl_id = hashlib.sha256(f"{su}|{selector}".encode("utf-8")).hexdigest()[:32]
+    final_mp4 = DOWNLOADS_DIR / f"{dl_id}.mp4"
+    meta_json = DOWNLOADS_DIR / f"{dl_id}.json"
+
+    if final_mp4.exists() and final_mp4.stat().st_size > 4096:
+        cached = _read_json(meta_json) or {}
+        _log(f"[ExtractDL {dl_id[:8]}] Cache hit ({final_mp4.stat().st_size / (1024 * 1024):.2f} MB)")
+        return {
+            "download_url": f"/api/extract/files/{dl_id}",
+            "title": cached.get("title") or "Video",
+            "filesize": final_mp4.stat().st_size,
+            "ext": "mp4",
+        }
+
+    _prune_cache_if_needed()
+    out_tmpl = str(DOWNLOADS_DIR / f"{dl_id}.%(ext)s")
+    _log(f"[ExtractDL {dl_id[:8]}] Downloading & muxing HD MP4 on Colab: {su[:85]}")
+
+    last_err = ""
+    success = False
+    for extra in _ytdlp_client_variants(su):
+        for old_p in DOWNLOADS_DIR.glob(f"{dl_id}.*"):
+            old_p.unlink(missing_ok=True)
+        cmd = [
+            "yt-dlp", "--no-playlist", "--no-warnings", "--no-check-certificates",
+            "-f", selector,
+            "--merge-output-format", "mp4",
+            "--remux-video", "mp4",
+            "--postprocessor-args", "ffmpeg:-movflags +faststart",
+            "-o", out_tmpl,
+        ] + extra + ["--", su]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if p.returncode == 0 and final_mp4.exists() and final_mp4.stat().st_size > 4096:
+                success = True
+                break
+            # If yt-dlp produced another extension (e.g. mkv/webm), remux to mp4 cleanly
+            alts = [x for x in DOWNLOADS_DIR.glob(f"{dl_id}.*") if x.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov") and x.stat().st_size > 4096]
+            if p.returncode == 0 and alts:
+                if alts[0] != final_mp4:
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(alts[0]), "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", str(final_mp4)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                    )
+                    alts[0].unlink(missing_ok=True)
+                if final_mp4.exists() and final_mp4.stat().st_size > 4096:
+                    success = True
+                    break
+            last_err = (p.stderr or p.stdout or "").strip()[-240:]
+        except subprocess.TimeoutExpired:
+            last_err = "Download timed out on Colab"
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not success:
+        raise HTTPException(422, f"Colab download failed: {last_err or 'Could not fetch video stream'}")
+
+    sz = final_mp4.stat().st_size
+    _atomic_write_json(meta_json, {"dl_id": dl_id, "url": su, "filesize": sz})
+    _log(f"[ExtractDL {dl_id[:8]}] Ready to stream to phone ({sz / (1024 * 1024):.2f} MB)")
+    return {
+        "download_url": f"/api/extract/files/{dl_id}",
+        "title": "Video",
+        "filesize": sz,
+        "ext": "mp4",
+    }
+
+@app.get("/api/extract/files/{dl_id}", dependencies=[Depends(verify)])
+def extract_file(dl_id: str):
+    sid = _safe_hex_id(dl_id, "dl_id")
+    fp = (DOWNLOADS_DIR / f"{sid}.mp4").resolve()
+    if not str(fp).startswith(str(DOWNLOADS_DIR) + os.sep) or not fp.exists():
+        raise HTTPException(404, "File not found")
+    return FileResponse(str(fp), media_type="video/mp4", filename=f"ghosteraser_{sid[:8]}.mp4")
 
 @app.post("/api/detect", dependencies=[Depends(verify)])
 async def detect(

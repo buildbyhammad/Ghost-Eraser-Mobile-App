@@ -40,6 +40,7 @@ class StudioRepository(
 ) {
     val projectsFlow: Flow<List<VideoProjectWithMasks>> = dao.observeProjectsWithMasks()
     val downloadsFlow: Flow<List<DownloadTaskEntity>> = dao.observeDownloads()
+    val inpaintSettingsFlow: Flow<com.example.data.local.InpaintEngineSettings> = prefsStore.inpaintSettingsFlow
 
     private val connectionStateFlow = MutableStateFlow(ColabConnectionState.DISCONNECTED)
     private val backendHardwareFlow = MutableStateFlow("Disconnected")
@@ -235,6 +236,19 @@ class StudioRepository(
     suspend fun extractViaBackendFallback(pageUrl: String): Result<ExtractResponseDto> {
         val endpoint = prefsStore.getActiveEndpoint()
         return backendClient.extractStreamFromBackend(endpoint, pageUrl)
+    }
+
+    suspend fun prepareColabDownload(pageUrl: String, formatId: String): Result<Pair<String, Long>> {
+        val endpoint = prefsStore.getActiveEndpoint()
+        return backendClient.prepareColabExtractDownload(endpoint, pageUrl, formatId)
+    }
+
+    suspend fun extractDirectYouTubeFallback(pageUrl: String): Result<List<com.example.media.SniffedMediaCandidate>> {
+        return com.example.media.YouTubeDirectExtractor.extractStreams(pageUrl)
+    }
+
+    suspend fun saveInpaintSettings(modelApiValue: String, featherPx: Int, dilatePx: Int) {
+        prefsStore.saveInpaintSettings(modelApiValue, featherPx, dilatePx)
     }
 
     fun pauseDownload(taskId: Long) = idmEngine.pauseTask(taskId)

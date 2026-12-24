@@ -26,6 +26,7 @@ data class HubUiState(
     val isImporting: Boolean = false,
     val isExtractingAudio: Boolean = false,
     val isExtractingBackend: Boolean = false,
+    val isPreparingColabDownload: Boolean = false,
     val isConnectingColab: Boolean = false,
     val isTestingConnection: Boolean = false,
     val colabTestResult: String? = null,
@@ -317,47 +318,82 @@ class HubViewModel(
             return
         }
 
-        // If Colab is connected, try fast server-side extraction first for instant fullscreen preview;
-        // otherwise open fullscreen mobile platform view with auto-preview enabled on first captured stream.
+        // If Colab is connected, run universal yt-dlp extraction first for instant multi-quality HD download;
+        // if Colab fails on YouTube, fall back to on-device YouTube extractor; otherwise open fullscreen mobile view.
         if (backendStatus.value.isOnline) {
             viewModelScope.launch {
                 _uiState.update { it.copy(isExtractingBackend = true, bannerMessage = null) }
-                repository.extractViaBackendFallback(cleanUrl)
-                    .onSuccess { dto ->
-                        val mediaUrl = dto.mediaUrl.orEmpty()
-                        val referer = dto.headers?.get("Referer") ?: cleanUrl
-                        val ua = dto.headers?.get("User-Agent") ?: MediaSnifferParser.MOBILE_CHROME_UA
-                        val candidate = SniffedMediaCandidate(
-                            url = mediaUrl,
-                            title = dto.title ?: "$platform Video",
-                            platform = platform,
-                            mimeType = if (MediaSnifferParser.isHlsUrl(mediaUrl)) "application/x-mpegURL" else "video/mp4",
-                            referer = referer,
-                            cookieHeader = "",
-                            userAgent = ua,
-                            isHls = MediaSnifferParser.isHlsUrl(mediaUrl)
-                        )
+                val colabResult = repository.extractViaBackendFallback(cleanUrl)
+                if (colabResult.isSuccess) {
+                    val dto = colabResult.getOrThrow()
+                    val candidates = buildCandidatesFromExtract(dto, cleanUrl, platform)
+                    if (candidates.isNotEmpty()) {
                         _uiState.update { state ->
                             state.copy(
                                 isExtractingBackend = false,
-                                detectedStreams = (listOf(candidate) + state.detectedStreams).distinctBy { it.url },
-                                previewCandidate = candidate
+                                detectedStreams = candidates,
+                                previewCandidate = candidates.first()
                             )
                         }
-                        probeAndMergeCandidate(candidate)
+                        candidates.firstOrNull()?.takeIf { !it.requiresColabDownload && it.url.isNotBlank() }?.let {
+                            probeAndMergeCandidate(it)
+                        }
+                        return@launch
                     }
-                    .onFailure {
+                }
+
+                // Fallback for YouTube Shorts/Watch from phone IP if Colab IP hit rate limit
+                if (MediaSnifferParser.isYouTubeUrl(cleanUrl)) {
+                    val ytDirect = repository.extractDirectYouTubeFallback(cleanUrl).getOrNull().orEmpty()
+                    if (ytDirect.isNotEmpty()) {
                         _uiState.update {
                             it.copy(
                                 isExtractingBackend = false,
-                                activePlatformUrl = cleanUrl,
-                                activePlatformTitle = platform,
-                                detectedStreams = emptyList(),
-                                previewCandidate = null,
-                                autoOpenPreviewPending = true
+                                detectedStreams = ytDirect,
+                                previewCandidate = ytDirect.first()
                             )
                         }
+                        probeAndMergeCandidate(ytDirect.first())
+                        return@launch
                     }
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isExtractingBackend = false,
+                        activePlatformUrl = cleanUrl,
+                        activePlatformTitle = platform,
+                        detectedStreams = emptyList(),
+                        previewCandidate = null,
+                        autoOpenPreviewPending = true
+                    )
+                }
+            }
+        } else if (MediaSnifferParser.isYouTubeUrl(cleanUrl)) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isExtractingBackend = true, bannerMessage = null) }
+                val ytDirect = repository.extractDirectYouTubeFallback(cleanUrl).getOrNull().orEmpty()
+                if (ytDirect.isNotEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            isExtractingBackend = false,
+                            detectedStreams = ytDirect,
+                            previewCandidate = ytDirect.first()
+                        )
+                    }
+                    probeAndMergeCandidate(ytDirect.first())
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isExtractingBackend = false,
+                            activePlatformUrl = cleanUrl,
+                            activePlatformTitle = platform,
+                            detectedStreams = emptyList(),
+                            previewCandidate = null,
+                            autoOpenPreviewPending = true
+                        )
+                    }
+                }
             }
         } else {
             _uiState.update {
@@ -371,6 +407,62 @@ class HubViewModel(
                 )
             }
         }
+    }
+
+    private fun buildCandidatesFromExtract(
+        dto: com.example.data.remote.ExtractResponseDto,
+        cleanUrl: String,
+        platform: String
+    ): List<SniffedMediaCandidate> {
+        val referer = dto.headers?.get("Referer") ?: cleanUrl
+        val ua = dto.headers?.get("User-Agent") ?: MediaSnifferParser.MOBILE_CHROME_UA
+        val pageUrl = dto.webpageUrl?.takeIf { it.isNotBlank() } ?: cleanUrl
+        val thumb = dto.thumbnailUrl.orEmpty()
+        val title = dto.title?.takeIf { it.isNotBlank() } ?: "$platform Video"
+
+        val parsedFormats = dto.formats.orEmpty()
+        if (parsedFormats.isNotEmpty()) {
+            return parsedFormats.mapIndexed { idx, fmt ->
+                val direct = fmt.mediaUrl.orEmpty()
+                val needsColab = fmt.needsColabDownload || direct.isBlank()
+                val candidateUrl = if (direct.isNotBlank()) direct else "colab://extract/$idx/${fmt.formatId}"
+                SniffedMediaCandidate(
+                    url = candidateUrl,
+                    title = title,
+                    platform = platform,
+                    mimeType = if (MediaSnifferParser.isHlsUrl(candidateUrl)) "application/x-mpegURL" else "video/mp4",
+                    referer = referer,
+                    cookieHeader = "",
+                    userAgent = ua,
+                    isHls = !needsColab && MediaSnifferParser.isHlsUrl(candidateUrl),
+                    qualityLabel = fmt.qualityLabel.ifBlank { "Best HD" },
+                    formatLabel = fmt.formatLabel.ifBlank { "MP4" },
+                    estimatedBytes = if (fmt.estimatedBytes > 0L) fmt.estimatedBytes else -1L,
+                    formatId = fmt.formatId,
+                    sourcePageUrl = pageUrl,
+                    thumbnailUrl = thumb,
+                    requiresColabDownload = needsColab
+                )
+            }
+        }
+
+        val mediaUrl = dto.mediaUrl.orEmpty()
+        if (mediaUrl.isBlank()) return emptyList()
+        return listOf(
+            SniffedMediaCandidate(
+                url = mediaUrl,
+                title = title,
+                platform = platform,
+                mimeType = if (MediaSnifferParser.isHlsUrl(mediaUrl)) "application/x-mpegURL" else "video/mp4",
+                referer = referer,
+                cookieHeader = "",
+                userAgent = ua,
+                isHls = MediaSnifferParser.isHlsUrl(mediaUrl),
+                sourcePageUrl = pageUrl,
+                thumbnailUrl = thumb,
+                requiresColabDownload = dto.needsColabDownload
+            )
+        )
     }
 
     fun registerSniffedStream(candidate: SniffedMediaCandidate) {
@@ -399,6 +491,7 @@ class HubViewModel(
     }
 
     private fun probeAndMergeCandidate(candidate: SniffedMediaCandidate) {
+        if (candidate.requiresColabDownload || !candidate.url.startsWith("http")) return
         viewModelScope.launch {
             val probed = runCatching { repository.probeStreamVariants(candidate) }.getOrNull() ?: return@launch
             if (probed.isEmpty()) return@launch
@@ -428,65 +521,159 @@ class HubViewModel(
     }
 
     fun closeFullscreenPreview() {
-        _uiState.update { it.copy(previewCandidate = null, autoOpenPreviewPending = false) }
+        _uiState.update { it.copy(previewCandidate = null, autoOpenPreviewPending = false, isPreparingColabDownload = false) }
     }
 
-    fun startCaptureDownloadFromCandidate(candidate: SniffedMediaCandidate) {
-        repository.enqueueCaptureDownload(
-            url = candidate.url,
-            title = candidate.title.ifBlank { "${candidate.platform} Clip" },
-            platform = candidate.platform,
-            referer = candidate.referer,
-            cookieHeader = candidate.cookieHeader,
-            userAgent = candidate.userAgent,
-            isHls = candidate.isHls,
-            qualityLabel = candidate.qualityLabel,
-            formatLabel = candidate.formatLabel
-        )
-        _uiState.update {
-            it.copy(
-                previewCandidate = null,
-                activePlatformUrl = null,
-                bannerMessage = "Saving ${candidate.qualityLabel} to Ghosteraser"
+    fun startCaptureDownloadFromCandidate(candidate: SniffedMediaCandidate, onQueued: () -> Unit = {}) {
+        if (!candidate.requiresColabDownload && candidate.url.startsWith("http")) {
+            repository.enqueueCaptureDownload(
+                url = candidate.url,
+                title = candidate.title.ifBlank { "${candidate.platform} Clip" },
+                platform = candidate.platform,
+                referer = candidate.referer,
+                cookieHeader = candidate.cookieHeader,
+                userAgent = candidate.userAgent,
+                isHls = candidate.isHls,
+                qualityLabel = candidate.qualityLabel,
+                formatLabel = candidate.formatLabel
             )
+            _uiState.update {
+                it.copy(
+                    previewCandidate = null,
+                    activePlatformUrl = null,
+                    bannerMessage = "Saving ${candidate.qualityLabel} to Ghosteraser"
+                )
+            }
+            onQueued()
+            return
+        }
+
+        // Colab-muxed HD MP4 path (YouTube Shorts 1080p, YouTube, Reddit, Instagram/TikTok DASH)
+        val sourceUrl = candidate.sourcePageUrl.ifBlank { candidate.referer }
+        if (sourceUrl.isBlank()) {
+            _uiState.update { it.copy(bannerMessage = "Missing source video URL") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPreparingColabDownload = true, bannerMessage = null) }
+            repository.prepareColabDownload(sourceUrl, candidate.formatId)
+                .onSuccess { (downloadUrl, _) ->
+                    repository.enqueueCaptureDownload(
+                        url = downloadUrl,
+                        title = candidate.title.ifBlank { "${candidate.platform} Clip" },
+                        platform = candidate.platform,
+                        referer = "",
+                        cookieHeader = "",
+                        userAgent = MediaSnifferParser.MOBILE_CHROME_UA,
+                        isHls = false,
+                        qualityLabel = candidate.qualityLabel,
+                        formatLabel = "MP4"
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isPreparingColabDownload = false,
+                            previewCandidate = null,
+                            activePlatformUrl = null,
+                            bannerMessage = "Downloading ${candidate.qualityLabel} MP4 to Ghosteraser"
+                        )
+                    }
+                    onQueued()
+                }
+                .onFailure { err ->
+                    // If user hasn't re-run Colab cell yet, fall back to direct phone-IP YouTube extractor if YouTube
+                    if (MediaSnifferParser.isYouTubeUrl(sourceUrl)) {
+                        val fallback = repository.extractDirectYouTubeFallback(sourceUrl).getOrNull()?.firstOrNull()
+                        if (fallback != null) {
+                            repository.enqueueCaptureDownload(
+                                url = fallback.url,
+                                title = fallback.title,
+                                platform = fallback.platform,
+                                referer = fallback.referer,
+                                cookieHeader = fallback.cookieHeader,
+                                userAgent = fallback.userAgent,
+                                isHls = fallback.isHls,
+                                qualityLabel = fallback.qualityLabel,
+                                formatLabel = fallback.formatLabel
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    isPreparingColabDownload = false,
+                                    previewCandidate = null,
+                                    activePlatformUrl = null,
+                                    bannerMessage = "Downloading ${fallback.qualityLabel} to Ghosteraser"
+                                )
+                            }
+                            onQueued()
+                            return@launch
+                        }
+                    }
+                    val msg = if (err.message == "UPDATE_COLAB_SCRIPT") {
+                        "Re-run your Colab cell once to enable 1080p YouTube HD muxing."
+                    } else {
+                        err.localizedMessage ?: "Failed to prepare HD video on Colab"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isPreparingColabDownload = false,
+                            bannerMessage = msg
+                        )
+                    }
+                }
         }
     }
 
     fun tryCloudExtractFallback(rawUrl: String) {
         val cleanUrl = MediaSnifferParser.extractCleanUrl(rawUrl) ?: return
+        val platform = MediaSnifferParser.detectPlatform(cleanUrl)
         viewModelScope.launch {
             _uiState.update { it.copy(isExtractingBackend = true, bannerMessage = null) }
-            repository.extractViaBackendFallback(cleanUrl)
-                .onSuccess { dto ->
-                    val mediaUrl = dto.mediaUrl.orEmpty()
-                    val platform = MediaSnifferParser.detectPlatform(cleanUrl)
-                    val candidate = SniffedMediaCandidate(
-                        url = mediaUrl,
-                        title = dto.title ?: "$platform Video",
-                        platform = platform,
-                        mimeType = if (MediaSnifferParser.isHlsUrl(mediaUrl)) "application/x-mpegURL" else "video/mp4",
-                        referer = dto.headers?.get("Referer") ?: cleanUrl,
-                        cookieHeader = "",
-                        userAgent = dto.headers?.get("User-Agent") ?: MediaSnifferParser.MOBILE_CHROME_UA,
-                        isHls = MediaSnifferParser.isHlsUrl(mediaUrl)
-                    )
-                    _uiState.update { state ->
-                        state.copy(
-                            isExtractingBackend = false,
-                            detectedStreams = (listOf(candidate) + state.detectedStreams).distinctBy { it.url },
-                            previewCandidate = candidate
-                        )
+            if (backendStatus.value.isOnline) {
+                val colabRes = repository.extractViaBackendFallback(cleanUrl)
+                if (colabRes.isSuccess) {
+                    val candidates = buildCandidatesFromExtract(colabRes.getOrThrow(), cleanUrl, platform)
+                    if (candidates.isNotEmpty()) {
+                        _uiState.update { state ->
+                            state.copy(
+                                isExtractingBackend = false,
+                                detectedStreams = candidates,
+                                previewCandidate = candidates.first()
+                            )
+                        }
+                        candidates.firstOrNull()?.takeIf { !it.requiresColabDownload && it.url.isNotBlank() }?.let {
+                            probeAndMergeCandidate(it)
+                        }
+                        return@launch
                     }
-                    probeAndMergeCandidate(candidate)
                 }
-                .onFailure { err ->
+            }
+
+            // On-device YouTube fallback (works for YouTube Shorts even if Colab is offline or rate-limited)
+            if (MediaSnifferParser.isYouTubeUrl(cleanUrl)) {
+                val ytDirect = repository.extractDirectYouTubeFallback(cleanUrl)
+                if (ytDirect.isSuccess && ytDirect.getOrNull().orEmpty().isNotEmpty()) {
+                    val list = ytDirect.getOrThrow()
                     _uiState.update {
                         it.copy(
                             isExtractingBackend = false,
-                            bannerMessage = err.localizedMessage ?: "Cloud extract failed"
+                            detectedStreams = list,
+                            previewCandidate = list.first()
                         )
                     }
+                    probeAndMergeCandidate(list.first())
+                    return@launch
                 }
+            }
+
+            _uiState.update {
+                it.copy(
+                    isExtractingBackend = false,
+                    bannerMessage = if (backendStatus.value.isOnline) {
+                        "No video detected on this page yet — play the video or open a specific clip."
+                    } else {
+                        "Connect Colab T4 to download HD videos from $platform."
+                    }
+                )
+            }
         }
     }
 

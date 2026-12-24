@@ -369,12 +369,16 @@ fun EditorScreen(
                                 uiState.playheadMs in mask.startMs..mask.endMs || mask.id == uiState.selectedMaskId
                             }
 
+                            val videoRefWidth = (project?.width ?: 1080).coerceAtLeast(360).toFloat()
+                            val pxScale = (stageWidthPx / videoRefWidth).coerceIn(0.25f, 1.5f)
                             visibleMasks.forEach { mask ->
                                 LiquidMaskOverlayBox(
                                     mask = mask,
                                     isSelected = mask.id == uiState.selectedMaskId,
                                     stageWidthPx = stageWidthPx,
                                     stageHeightPx = stageHeightPx,
+                                    dilateStagePx = uiState.dilatePx * pxScale,
+                                    featherStagePx = uiState.featherPx * pxScale,
                                     onSelect = { editorViewModel.selectMask(mask.id) },
                                     onUpdateBounds = { l, t, r, b ->
                                         editorViewModel.updateMaskBounds(mask, l, t, r, b)
@@ -469,10 +473,13 @@ fun EditorScreen(
                 )
 
                 // Flush Edge-to-Edge Bottom-Hugging Edits / CapCut Pro Tool Dock
+                val isEngineCustomized = uiState.selectedModel != EraseModelOption.LAMA ||
+                    uiState.featherPx != 9 || uiState.dilatePx != 6
                 EditsBottomHuggingToolBar(
                     isProcessing = uiState.isProcessing,
                     isColabOnline = backendStatus.isOnline,
                     isTrimActive = uiState.isVideoSelected || uiState.hasActiveTrim,
+                    isEngineCustomized = isEngineCustomized,
                     isCompareActive = uiState.isCompareMode || (uiState.isCleaned && !uiState.isViewingCleaned),
                     hasMasks = uiState.masks.isNotEmpty(),
                     onDetect = editorViewModel::runAutoOcrScan,
@@ -493,10 +500,15 @@ fun EditorScreen(
             featherPx = uiState.featherPx,
             dilatePx = uiState.dilatePx,
             isColabOnline = backendStatus.isOnline,
+            hasMasks = uiState.masks.any { it.isEnabled },
             onSelectModel = editorViewModel::selectModel,
             onFeatherChange = editorViewModel::updateFeatherPx,
             onDilateChange = editorViewModel::updateDilatePx,
             onResetDefaults = editorViewModel::resetInpaintDefaults,
+            onApplyAndClean = {
+                showTuneSheet = false
+                editorViewModel.startCleanVideo()
+            },
             onDismiss = { showTuneSheet = false }
         )
     }
@@ -844,10 +856,12 @@ private fun EraseTuneSheet(
     featherPx: Int,
     dilatePx: Int,
     isColabOnline: Boolean,
+    hasMasks: Boolean,
     onSelectModel: (EraseModelOption) -> Unit,
     onFeatherChange: (Int) -> Unit,
     onDilateChange: (Int) -> Unit,
     onResetDefaults: () -> Unit,
+    onApplyAndClean: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -864,7 +878,7 @@ private fun EraseTuneSheet(
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 26.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -874,7 +888,11 @@ private fun EraseTuneSheet(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Inpaint Engine", style = MaterialTheme.typography.titleLarge, color = WarmPorcelain)
                     Text(
-                        text = if (isColabOnline) "Colab T4 GPU Connected · Server-Side AI" else "Connect Colab T4 to detect & clean video",
+                        text = if (isColabOnline) {
+                            "Synced to Colab T4 · ${selectedModel.displayName} · Fth ${featherPx}px · Exp ${dilatePx}px"
+                        } else {
+                            "Connect Colab T4 to detect & clean video"
+                        },
                         style = MonoBadgeStyle,
                         color = if (isColabOnline) SoftEmerald else ChampagneGold
                     )
@@ -929,7 +947,7 @@ private fun EraseTuneSheet(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -937,6 +955,11 @@ private fun EraseTuneSheet(
                     Text("Edge Feather", style = MaterialTheme.typography.labelLarge, color = WarmPorcelain)
                     Text("${featherPx}px", style = MonoBadgeStyle, color = RoseBlush)
                 }
+                Text(
+                    text = if (featherPx == 0) "Hard edge cutout (0px blend)" else "Softly blends inpainted border across ${featherPx}px",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedMauve
+                )
                 Slider(
                     value = featherPx.toFloat(),
                     onValueChange = { onFeatherChange(it.roundToInt()) },
@@ -950,7 +973,7 @@ private fun EraseTuneSheet(
                 )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -958,6 +981,11 @@ private fun EraseTuneSheet(
                     Text("Mask Expand", style = MaterialTheme.typography.labelLarge, color = WarmPorcelain)
                     Text("${dilatePx}px", style = MonoBadgeStyle, color = ChampagneGold)
                 }
+                Text(
+                    text = if (dilatePx == 0) "Exact box bounds (no expansion)" else "Expands every mask outward by ${dilatePx}px to catch shadows & outlines",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedMauve
+                )
                 Slider(
                     value = dilatePx.toFloat(),
                     onValueChange = { onDilateChange(it.roundToInt()) },
@@ -970,6 +998,26 @@ private fun EraseTuneSheet(
                     modifier = Modifier.testTag("tune_dilate_slider")
                 )
             }
+
+            LiquidGlassPrimaryButton(
+                onClick = onApplyAndClean,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tune_apply_clean_button")
+            ) {
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = when {
+                        !isColabOnline -> "Connect Colab & Apply"
+                        hasMasks -> "Apply & Clean on Colab T4"
+                        else -> "Apply & Auto-Clean on Colab T4"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = OnCrimson,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }
@@ -980,6 +1028,8 @@ private fun LiquidMaskOverlayBox(
     isSelected: Boolean,
     stageWidthPx: Float,
     stageHeightPx: Float,
+    dilateStagePx: Float,
+    featherStagePx: Float,
     onSelect: () -> Unit,
     onUpdateBounds: (Float, Float, Float, Float) -> Unit
 ) {
@@ -999,6 +1049,23 @@ private fun LiquidMaskOverlayBox(
         !mask.isEnabled -> MutedMauve.copy(alpha = 0.65f)
         mask.isAutoDetected -> RoseBlush
         else -> ChampagneGold
+    }
+
+    // Visual preview of Mask Expand + Edge Feather outer zone when mask is selected
+    val totalHaloPx = (dilateStagePx + featherStagePx).coerceAtLeast(0f)
+    if (isSelected && mask.isEnabled && totalHaloPx >= 1.5f) {
+        val haloX = (xPx - totalHaloPx).coerceAtLeast(0f).roundToInt()
+        val haloY = (yPx - totalHaloPx).coerceAtLeast(0f).roundToInt()
+        val haloW = (rawWidthPx + totalHaloPx * 2f).coerceAtMost(stageWidthPx - haloX).coerceAtLeast(rawWidthPx)
+        val haloH = (rawHeightPx + totalHaloPx * 2f).coerceAtMost(stageHeightPx - haloY).coerceAtLeast(rawHeightPx)
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(haloX, haloY) }
+                .size(width = with(density) { haloW.toDp() }, height = with(density) { haloH.toDp() })
+                .clip(RoundedCornerShape(10.dp))
+                .background(RoseBlush.copy(alpha = 0.08f))
+                .border(1.dp, RoseBlush.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+        )
     }
 
     // 1. Movable Mask Box Body (keyed ONLY on mask.id + stage size so drag NEVER cancels!)
@@ -1116,6 +1183,7 @@ private fun EditsBottomHuggingToolBar(
     isProcessing: Boolean,
     isColabOnline: Boolean,
     isTrimActive: Boolean,
+    isEngineCustomized: Boolean,
     isCompareActive: Boolean,
     hasMasks: Boolean,
     onDetect: () -> Unit,
@@ -1177,7 +1245,8 @@ private fun EditsBottomHuggingToolBar(
             EditsToolButton(
                 label = "Engine",
                 icon = Icons.Rounded.Tune,
-                isActive = false,
+                isActive = isEngineCustomized,
+                badgeDotColor = if (isEngineCustomized) ChampagneGold else null,
                 accent = RoseBlush,
                 enabled = !isProcessing,
                 onClick = onOpenTune,

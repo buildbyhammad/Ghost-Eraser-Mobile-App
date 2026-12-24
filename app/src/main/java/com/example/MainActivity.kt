@@ -70,13 +70,18 @@ class MainActivity : ComponentActivity() {
         val appCtx = applicationContext
         val dao = GhostEraserDatabase.getInstance(appCtx).ghostEraserDao()
         val mediaManager = VideoMediaManager(appCtx)
+        val prefsStore = BridgePreferencesStore(appCtx)
+        val idmEngine = IdmDownloadEngine(dao, mediaManager) {
+            val ep = prefsStore.getActiveEndpoint()
+            ep.baseUrl to ep.apiKey
+        }
         StudioRepository(
             appContext = appCtx,
             dao = dao,
-            prefsStore = BridgePreferencesStore(appCtx),
+            prefsStore = prefsStore,
             mediaManager = mediaManager,
             backendClient = GhostEraserBridgeClient(),
-            idmEngine = IdmDownloadEngine(dao, mediaManager)
+            idmEngine = idmEngine
         )
     }
 

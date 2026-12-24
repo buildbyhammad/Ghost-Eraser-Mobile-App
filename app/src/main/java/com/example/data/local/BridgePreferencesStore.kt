@@ -87,12 +87,21 @@ data class StudioBackendStatus(
         get() = PrewiredBackendConfig.isValidPublicHttpsUrl(notebookUrl)
 }
 
+data class InpaintEngineSettings(
+    val modelApiValue: String = "lama",
+    val featherPx: Int = 9,
+    val dilatePx: Int = 6
+)
+
 class BridgePreferencesStore(private val context: Context) {
     private object Keys {
         val ENGINE_MODE = stringPreferencesKey("preferred_engine_mode")
         val COLAB_TUNNEL_URL = stringPreferencesKey("colab_tunnel_url")
         val COLAB_SESSION_KEY = stringPreferencesKey("colab_session_key")
         val COLAB_NOTEBOOK_URL = stringPreferencesKey("colab_notebook_url")
+        val INPAINT_MODEL = stringPreferencesKey("inpaint_model")
+        val INPAINT_FEATHER_PX = androidx.datastore.preferences.core.intPreferencesKey("inpaint_feather_px")
+        val INPAINT_DILATE_PX = androidx.datastore.preferences.core.intPreferencesKey("inpaint_dilate_px")
     }
 
     val colabPrefsFlow: Flow<ColabConnectionPrefs> = context.studioPrefsDataStore.data.map { prefs ->
@@ -100,6 +109,14 @@ class BridgePreferencesStore(private val context: Context) {
             tunnelUrl = prefs[Keys.COLAB_TUNNEL_URL].orEmpty(),
             sessionKey = prefs[Keys.COLAB_SESSION_KEY].orEmpty(),
             notebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL].orEmpty()
+        )
+    }
+
+    val inpaintSettingsFlow: Flow<InpaintEngineSettings> = context.studioPrefsDataStore.data.map { prefs ->
+        InpaintEngineSettings(
+            modelApiValue = prefs[Keys.INPAINT_MODEL]?.lowercase()?.takeIf { it in setOf("lama", "telea", "ns") } ?: "lama",
+            featherPx = (prefs[Keys.INPAINT_FEATHER_PX] ?: 9).coerceIn(0, 24),
+            dilatePx = (prefs[Keys.INPAINT_DILATE_PX] ?: 6).coerceIn(0, 20)
         )
     }
 
@@ -159,6 +176,14 @@ class BridgePreferencesStore(private val context: Context) {
     suspend fun setPreferredEngine(mode: EraseEngineMode) {
         context.studioPrefsDataStore.edit { prefs ->
             prefs[Keys.ENGINE_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveInpaintSettings(modelApiValue: String, featherPx: Int, dilatePx: Int) {
+        context.studioPrefsDataStore.edit { prefs ->
+            prefs[Keys.INPAINT_MODEL] = modelApiValue.lowercase()
+            prefs[Keys.INPAINT_FEATHER_PX] = featherPx.coerceIn(0, 24)
+            prefs[Keys.INPAINT_DILATE_PX] = dilatePx.coerceIn(0, 20)
         }
     }
 }

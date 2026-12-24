@@ -113,16 +113,20 @@ import java.util.concurrent.atomic.AtomicReference
 private data class PlatformQuickLink(val name: String, val url: String)
 
 private val QUICK_PLATFORMS = listOf(
+    PlatformQuickLink("YouTube", "https://m.youtube.com/shorts"),
+    PlatformQuickLink("TikTok", "https://www.tiktok.com"),
+    PlatformQuickLink("Instagram", "https://www.instagram.com"),
     PlatformQuickLink("Douyin", "https://www.douyin.com"),
     PlatformQuickLink("RedNote", "https://www.xiaohongshu.com"),
     PlatformQuickLink("Kuaishou", "https://www.kuaishou.com"),
-    PlatformQuickLink("TikTok", "https://www.tiktok.com"),
-    PlatformQuickLink("Instagram", "https://www.instagram.com"),
+    PlatformQuickLink("X", "https://x.com"),
+    PlatformQuickLink("Facebook", "https://m.facebook.com"),
     PlatformQuickLink("Bilibili", "https://m.bilibili.com")
 )
 
 private class WebViewSnifferBridge(
-    private val onUrlSniffed: (url: String, title: String, mime: String) -> Unit
+    private val onUrlSniffed: (url: String, title: String, mime: String) -> Unit,
+    private val onPageUrlChanged: (url: String, title: String) -> Unit
 ) {
     @JavascriptInterface
     fun onMediaFound(url: String?, title: String?, mime: String?) {
@@ -130,6 +134,14 @@ private class WebViewSnifferBridge(
         if (!safeUrl.startsWith("http://") && !safeUrl.startsWith("https://")) return
         if (MediaSnifferParser.isLikelyVideoStream(safeUrl, mime)) {
             onUrlSniffed(safeUrl, title.orEmpty(), mime ?: "video/mp4")
+        }
+    }
+
+    @JavascriptInterface
+    fun onUrlChanged(url: String?, title: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) {
+            onPageUrlChanged(safeUrl, title.orEmpty())
         }
     }
 }
@@ -334,15 +346,15 @@ fun IdmGrabberScreen(
         )
     }
 
-    // TikTok / Reels-Style Fullscreen Video Preview + Size/Format Picker
+    // TikTok / Reels / Shorts-Style Fullscreen Video Preview + Size/Format Picker
     uiState.previewCandidate?.let { selected ->
         FullScreenStreamPreviewDialog(
             candidates = uiState.detectedStreams.ifEmpty { listOf(selected) },
             selectedCandidate = selected,
+            isPreparingDownload = uiState.isPreparingColabDownload,
             onSelectCandidate = viewModel::selectPreviewVariant,
             onDownloadSelected = { chosen ->
-                viewModel.startCaptureDownloadFromCandidate(chosen)
-                onNavigateToQueue()
+                viewModel.startCaptureDownloadFromCandidate(chosen, onQueued = onNavigateToQueue)
             },
             onDismiss = viewModel::closeFullscreenPreview
         )
@@ -427,9 +439,8 @@ fun IdmGrabberScreen(
                                 }
                                 LiquidGlassPrimaryButton(
                                     onClick = {
-                                        viewModel.startCaptureDownloadFromCandidate(candidate)
+                                        viewModel.startCaptureDownloadFromCandidate(candidate, onQueued = onNavigateToQueue)
                                         showStreamsSheet = false
-                                        onNavigateToQueue()
                                     },
                                     height = 48.dp,
                                     modifier = Modifier.testTag("download_candidate_$index")
@@ -586,23 +597,33 @@ private fun FullScreenPlatformMobileDialog(
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
                             addJavascriptInterface(
-                                WebViewSnifferBridge { foundUrl, foundTitle, foundMime ->
-                                    val ref = safeUrlRef.get().orEmpty()
-                                    val latestTitle = safeTitleRef.get().orEmpty()
-                                    val cookies = runCatching { CookieManager.getInstance().getCookie(foundUrl) }.getOrNull().orEmpty()
-                                    onStreamSniffed(
-                                        SniffedMediaCandidate(
-                                            url = foundUrl,
-                                            title = foundTitle.ifBlank { latestTitle }.ifBlank { "${MediaSnifferParser.detectPlatform(ref)} Clip" },
-                                            platform = MediaSnifferParser.detectPlatform(ref),
-                                            mimeType = foundMime,
-                                            referer = ref,
-                                            cookieHeader = cookies,
-                                            userAgent = MediaSnifferParser.MOBILE_CHROME_UA,
-                                            isHls = MediaSnifferParser.isHlsUrl(foundUrl)
+                                WebViewSnifferBridge(
+                                    onUrlSniffed = { foundUrl, foundTitle, foundMime ->
+                                        val ref = safeUrlRef.get().orEmpty()
+                                        val latestTitle = safeTitleRef.get().orEmpty()
+                                        val cookies = runCatching { CookieManager.getInstance().getCookie(foundUrl) }.getOrNull().orEmpty()
+                                        onStreamSniffed(
+                                            SniffedMediaCandidate(
+                                                url = foundUrl,
+                                                title = foundTitle.ifBlank { latestTitle }.ifBlank { "${MediaSnifferParser.detectPlatform(ref)} Clip" },
+                                                platform = MediaSnifferParser.detectPlatform(ref),
+                                                mimeType = foundMime,
+                                                referer = ref,
+                                                cookieHeader = cookies,
+                                                userAgent = MediaSnifferParser.MOBILE_CHROME_UA,
+                                                isHls = MediaSnifferParser.isHlsUrl(foundUrl)
+                                            )
                                         )
-                                    )
-                                },
+                                    },
+                                    onPageUrlChanged = { updatedUrl, updatedTitle ->
+                                        safeUrlRef.set(updatedUrl)
+                                        if (updatedTitle.isNotBlank()) safeTitleRef.set(updatedTitle)
+                                        post {
+                                            currentUrl = updatedUrl
+                                            if (updatedTitle.isNotBlank()) pageTitle = updatedTitle
+                                        }
+                                    }
+                                ),
                                 "GhostIdmBridge"
                             )
 
@@ -623,6 +644,14 @@ private fun FullScreenPlatformMobileDialog(
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                     val scheme = request?.url?.scheme?.lowercase() ?: return true
                                     return scheme != "http" && scheme != "https"
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                                        currentUrl = url
+                                        safeUrlRef.set(url)
+                                    }
                                 }
 
                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -668,57 +697,98 @@ private fun FullScreenPlatformMobileDialog(
                 )
             }
 
-            // Floating Preview & Download Bar when streams are captured in fullscreen mobile view
+            // Always-visible Floating Download Bar in fullscreen mobile browser (works for YouTube Shorts + all platforms!)
             AnimatedVisibility(
-                visible = detectedStreams.isNotEmpty(),
+                visible = true,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                 exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 16.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LiquidGlassPrimaryButton(
-                        onClick = { detectedStreams.firstOrNull()?.let(onPreviewStream) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("idm_detected_streams_pill")
+                val isShort = currentUrl.contains("/shorts/", ignoreCase = true)
+                if (detectedStreams.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Rounded.PlayCircle, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Download Video (${detectedStreams.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = OnCrimson,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    LiquidGlassCard(
-                        cornerRadius = 50.dp,
-                        elevated = true,
-                        accentTint = ChampagneGold,
-                        onClick = onOpenSizesSheet,
-                        modifier = Modifier
-                            .height(52.dp)
-                            .testTag("capture_formats_sheet_button")
-                    ) {
-                        Row(
+                        LiquidGlassPrimaryButton(
+                            onClick = { detectedStreams.firstOrNull()?.let(onPreviewStream) },
                             modifier = Modifier
-                                .padding(horizontal = 14.dp)
-                                .align(Alignment.Center),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                .weight(1f)
+                                .testTag("idm_detected_streams_pill")
                         ) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "Quality", tint = ChampagneGold, modifier = Modifier.size(18.dp))
-                            Text("Quality", style = MonoBadgeStyle, color = WarmPorcelain)
+                            Icon(Icons.Rounded.PlayCircle, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Download Video (${detectedStreams.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = OnCrimson,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        LiquidGlassCard(
+                            cornerRadius = 50.dp,
+                            elevated = true,
+                            accentTint = ChampagneGold,
+                            onClick = onOpenSizesSheet,
+                            modifier = Modifier
+                                .height(52.dp)
+                                .testTag("capture_formats_sheet_button")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(horizontal = 14.dp)
+                                    .align(Alignment.Center),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "Quality", tint = ChampagneGold, modifier = Modifier.size(18.dp))
+                                Text("Quality", style = MonoBadgeStyle, color = WarmPorcelain)
+                            }
+                        }
+                    }
+                } else {
+                    LiquidGlassPrimaryButton(
+                        onClick = {
+                            val liveUrl = webViewRef.value?.url?.takeIf { it.startsWith("http") } ?: currentUrl
+                            onCloudExtract(liveUrl)
+                        },
+                        enabled = !isExtractingBackend,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("idm_universal_grab_button")
+                    ) {
+                        if (isExtractingBackend) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = OnCrimson, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "Extracting HD Video...",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = OnCrimson,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        } else {
+                            Icon(Icons.Rounded.Download, contentDescription = null, tint = OnCrimson, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    isShort && isColabOnline -> "Download YouTube Short (HD)"
+                                    isShort -> "Download YouTube Short"
+                                    isColabOnline -> "Download Video (Colab HD)"
+                                    else -> "Download This Video"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = OnCrimson,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

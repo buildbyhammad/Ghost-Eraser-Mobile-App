@@ -14,7 +14,11 @@ data class SniffedMediaCandidate(
     val qualityLabel: String = MediaSnifferParser.inferQualityLabel(url),
     val formatLabel: String = MediaSnifferParser.inferFormatLabel(url, mimeType),
     val estimatedBytes: Long = -1L,
-    val detectedAt: Long = System.currentTimeMillis()
+    val detectedAt: Long = System.currentTimeMillis(),
+    val formatId: String = "",
+    val sourcePageUrl: String = "",
+    val thumbnailUrl: String = "",
+    val requiresColabDownload: Boolean = false
 )
 
 object MediaSnifferParser {
@@ -23,9 +27,12 @@ object MediaSnifferParser {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private val urlRegex = Regex("""https?://[^\s"'<>\]\)]+""", RegexOption.IGNORE_CASE)
+    private val ytShortsRegex = Regex("""(?:youtube\.com)/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE)
+    private val ytShortLinkRegex = Regex("""youtu\.be/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE)
+    private val ytWatchRegex = Regex("""[?&]v=([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE)
 
     /**
-     * Extracts the clean URL even from messy Douyin / Kuaishou / RedNote (Xiaohongshu) share text,
+     * Extracts the clean URL even from messy Douyin / Kuaishou / RedNote / YouTube share text,
      * e.g. "7.45 复制打开抖音... https://v.douyin.com/iRNBho6M/ 12/08"
      */
     fun extractCleanUrl(rawInput: String): String? {
@@ -42,16 +49,39 @@ object MediaSnifferParser {
         return cleaned
     }
 
+    fun extractYouTubeVideoId(url: String): String? {
+        val trimmed = url.trim()
+        ytShortsRegex.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+        ytShortLinkRegex.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+        if (trimmed.contains("youtube.com", ignoreCase = true)) {
+            ytWatchRegex.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+        }
+        return null
+    }
+
+    fun isYouTubeUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("googlevideo.com")
+    }
+
     fun detectPlatform(url: String): String {
         val lower = url.lowercase()
         return when {
+            lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("googlevideo.com") -> "YouTube"
             lower.contains("douyin") || lower.contains("iesdouyin") || lower.contains("douyinvod") -> "Douyin"
             lower.contains("xiaohongshu") || lower.contains("xhslink") || lower.contains("xhscdn") -> "RedNote"
             lower.contains("kuaishou") || lower.contains("kwimgs") || lower.contains("kwaicdn") -> "Kuaishou"
-            lower.contains("tiktok") || lower.contains("tiktokcdn") -> "TikTok"
-            lower.contains("instagram") || lower.contains("cdninstagram") -> "Instagram"
+            lower.contains("tiktok") || lower.contains("tiktokcdn") || lower.contains("tiktokv") -> "TikTok"
+            lower.contains("instagram") || lower.contains("cdninstagram") || lower.contains("instagr.am") -> "Instagram"
+            lower.contains("facebook") || lower.contains("fb.watch") || lower.contains("fbcdn.net") -> "Facebook"
             lower.contains("bilibili") || lower.contains("b23.tv") -> "Bilibili"
             lower.contains("x.com") || lower.contains("twitter") || lower.contains("twimg") -> "X"
+            lower.contains("reddit.com") || lower.contains("redd.it") -> "Reddit"
+            lower.contains("vimeo.com") || lower.contains("vimeocdn") -> "Vimeo"
+            lower.contains("pinterest") || lower.contains("pin.it") || lower.contains("pinimg") -> "Pinterest"
+            lower.contains("twitch.tv") -> "Twitch"
+            lower.contains("dailymotion") || lower.contains("dai.ly") -> "Dailymotion"
+            lower.contains("snapchat") -> "Snapchat"
             isDirectVideoExtension(lower) -> "Direct"
             else -> "Web"
         }
@@ -110,6 +140,13 @@ object MediaSnifferParser {
         )
         if (ignoredExts.any { path.endsWith(it) }) return false
 
+        // Exclude YouTube tiny audio-only/range-sliced MSE chunks from spamming direct sniff list
+        if (lower.contains("googlevideo.com/videoplayback")) {
+            val isAudio = lower.contains("mime=audio") || lower.contains("mime%3daudio")
+            val isChunked = lower.contains("&range=") || lower.contains("?range=")
+            return !isAudio && !isChunked && (lower.contains("mime=video") || lower.contains("mime%3dvideo"))
+        }
+
         if (isDirectVideoExtension(lower)) return true
         if (acceptHeader?.contains("video/", ignoreCase = true) == true) return true
 
@@ -127,8 +164,13 @@ object MediaSnifferParser {
             "mime_type=video",
             "video/mp4",
             "v16-webapp",
+            "tiktokv.com",
             "cdninstagram.com/o1/v/t16",
-            "video.twimg.com"
+            "video.twimg.com",
+            "fbcdn.net/v/",
+            "v.redd.it/",
+            "vimeocdn.com",
+            "v1.pinimg.com/videos"
         )
         return videoCdnHints.any { lower.contains(it) }
     }
@@ -141,6 +183,17 @@ object MediaSnifferParser {
             }
             window.__ghostSnifferInstalled = true;
             var seen = {};
+            var lastHref = location.href;
+            function notifyUrl() {
+                try {
+                    if (location.href && location.href !== lastHref) {
+                        lastHref = location.href;
+                        if (window.GhostIdmBridge && window.GhostIdmBridge.onUrlChanged) {
+                            window.GhostIdmBridge.onUrlChanged(location.href, document.title || '');
+                        }
+                    }
+                } catch(e) {}
+            }
             function emit(u, mime) {
                 if (!u || typeof u !== 'string') return;
                 var clean = u.replace(/\\u002F/g, '/').replace(/\\\//g, '/').trim();
@@ -155,6 +208,7 @@ object MediaSnifferParser {
                 } catch(e) {}
             }
             function scanDom() {
+                notifyUrl();
                 try {
                     var vids = document.querySelectorAll('video, source');
                     for (var i = 0; i < vids.length; i++) {
@@ -163,7 +217,7 @@ object MediaSnifferParser {
                         if (el.src) emit(el.src, el.type || 'video/mp4');
                     }
                     var scripts = document.querySelectorAll('script');
-                    var re = /https?:\\?\/\\?\/[^"'\s<>\\]+(?:\.mp4|\.m3u8|aweme\/v1\/play|sns-video|douyinvod|kwaicdn)[^"'\s<>\\]*/gi;
+                    var re = /https?:\\?\/\\?\/[^"'\s<>\\]+(?:\.mp4|\.m3u8|aweme\/v1\/play|sns-video|douyinvod|kwaicdn|video\.twimg\.com|v1\.pinimg\.com\/videos)[^"'\s<>\\]*/gi;
                     for (var s = 0; s < Math.min(scripts.length, 25); s++) {
                         var txt = scripts[s].textContent || '';
                         if (txt.length > 40 && txt.length < 300000) {
@@ -181,6 +235,7 @@ object MediaSnifferParser {
             scanDom();
             setTimeout(scanDom, 900);
             setTimeout(scanDom, 2400);
+            setInterval(notifyUrl, 900);
             try {
                 var mo = new MutationObserver(function() { scanDom(); });
                 mo.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });

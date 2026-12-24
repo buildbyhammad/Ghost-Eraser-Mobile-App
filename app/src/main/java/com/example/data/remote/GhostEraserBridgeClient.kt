@@ -61,6 +61,8 @@ class GhostEraserBridgeClient {
     private val healthAdapter = moshi.adapter(HealthResponse::class.java)
     private val extractReqAdapter = moshi.adapter(ExtractRequestDto::class.java)
     private val extractRespAdapter = moshi.adapter(ExtractResponseDto::class.java)
+    private val extractDlReqAdapter = moshi.adapter(ExtractDownloadRequestDto::class.java)
+    private val extractDlRespAdapter = moshi.adapter(ExtractDownloadResponseDto::class.java)
     private val jobAdapter = moshi.adapter(JobResponse::class.java)
     private val masksListAdapter = moshi.adapter<List<MaskPayloadDto>>(
         Types.newParameterizedType(List::class.java, MaskPayloadDto::class.java)
@@ -222,14 +224,50 @@ class GhostEraserBridgeClient {
                     throw IllegalStateException("Session key expired — reconnect Colab.")
                 }
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("Colab extract failed (HTTP ${resp.code}).")
+                    val detail = runCatching { JSONObject(resp.body?.string().orEmpty()).optString("detail") }.getOrDefault("")
+                    throw IllegalStateException(detail.ifBlank { "Colab extract failed (HTTP ${resp.code})." })
                 }
                 val parsed = extractRespAdapter.fromJson(resp.body?.string().orEmpty())
                     ?: throw IllegalStateException("Empty extractor response")
-                if (parsed.mediaUrl.isNullOrBlank()) {
-                    throw IllegalStateException("No playable video URL returned")
+                val hasFormats = !parsed.formats.isNullOrEmpty()
+                if (parsed.mediaUrl.isNullOrBlank() && !hasFormats) {
+                    throw IllegalStateException("No playable video formats returned")
                 }
                 parsed
+            }
+        }
+    }
+
+    suspend fun prepareColabExtractDownload(
+        endpoint: ActiveBackendEndpoint,
+        pageUrl: String,
+        formatId: String
+    ): Result<Pair<String, Long>> = withContext(Dispatchers.IO) {
+        if (!endpoint.isConfigured || endpoint.isGradioSpace) {
+            return@withContext Result.failure(IllegalStateException("Connect Google Colab to download HD streams."))
+        }
+        runCatching {
+            val json = extractDlReqAdapter.toJson(ExtractDownloadRequestDto(url = pageUrl.trim(), formatId = formatId.trim()))
+            val req = buildAuthedRequest(endpoint, "${endpoint.baseUrl}/api/extract/download")
+                .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401) {
+                    throw IllegalStateException("Session key expired — reconnect Colab.")
+                }
+                if (resp.code == 404) {
+                    throw IllegalStateException("UPDATE_COLAB_SCRIPT")
+                }
+                if (!resp.isSuccessful) {
+                    val detail = runCatching { JSONObject(resp.body?.string().orEmpty()).optString("detail") }.getOrDefault("")
+                    throw IllegalStateException(detail.ifBlank { "Colab download prepare failed (HTTP ${resp.code})" })
+                }
+                val parsed = extractDlRespAdapter.fromJson(resp.body?.string().orEmpty())
+                    ?: throw IllegalStateException("Empty download prepare response")
+                val rel = parsed.downloadUrl.orEmpty()
+                if (rel.isBlank()) throw IllegalStateException("Missing prepared file URL")
+                val fullUrl = if (rel.startsWith("http://") || rel.startsWith("https://")) rel else "${endpoint.baseUrl}$rel"
+                fullUrl to parsed.filesize
             }
         }
     }

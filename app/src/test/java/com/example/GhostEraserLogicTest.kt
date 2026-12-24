@@ -206,4 +206,23 @@ class GhostEraserLogicTest {
         )
         dns.lookup("never-seen.trycloudflare.com")
     }
+
+    @Test
+    fun mediaSniffer_detectsYouTubeShortsAndExtractsVideoId() {
+        val shortsUrl = "https://youtube.com/shorts/dQw4w9WgXcQ?si=abc123"
+        assertEquals("YouTube", com.example.media.MediaSnifferParser.detectPlatform(shortsUrl))
+        assertTrue(com.example.media.MediaSnifferParser.isYouTubeUrl(shortsUrl))
+        assertEquals("dQw4w9WgXcQ", com.example.media.MediaSnifferParser.extractYouTubeVideoId(shortsUrl))
+        assertEquals("dQw4w9WgXcQ", com.example.media.MediaSnifferParser.extractYouTubeVideoId("https://youtu.be/dQw4w9WgXcQ?t=5"))
+        assertEquals("dQw4w9WgXcQ", com.example.media.MediaSnifferParser.extractYouTubeVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ&feature=share"))
+    }
+
+    @Test
+    fun mediaSniffer_detectsUniversalPlatforms() {
+        assertEquals("Facebook", com.example.media.MediaSnifferParser.detectPlatform("https://fb.watch/abc123/"))
+        assertEquals("Reddit", com.example.media.MediaSnifferParser.detectPlatform("https://www.reddit.com/r/videos/comments/xyz/"))
+        assertEquals("Vimeo", com.example.media.MediaSnifferParser.detectPlatform("https://vimeo.com/123456789"))
+        assertEquals("Pinterest", com.example.media.MediaSnifferParser.detectPlatform("https://pin.it/abc123"))
+        assertEquals("TikTok", com.example.media.MediaSnifferParser.detectPlatform("https://vm.tiktok.com/ZM8abc/"))
+    }
 }

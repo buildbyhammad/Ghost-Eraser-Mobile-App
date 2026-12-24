@@ -92,6 +92,19 @@ class EditorViewModel(
 
     init {
         viewModelScope.launch {
+            repository.inpaintSettingsFlow.collect { saved ->
+                val model = EraseModelOption.entries.firstOrNull { it.apiValue == saved.modelApiValue }
+                    ?: EraseModelOption.LAMA
+                _uiState.update { state ->
+                    state.copy(
+                        selectedModel = model,
+                        featherPx = saved.featherPx,
+                        dilatePx = saved.dilatePx
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
             combine(
                 repository.observeProject(projectId),
                 repository.observeMasks(projectId)
@@ -291,14 +304,22 @@ class EditorViewModel(
 
     fun selectModel(model: EraseModelOption) {
         _uiState.update { it.copy(selectedModel = model) }
+        val cur = _uiState.value
+        viewModelScope.launch { repository.saveInpaintSettings(model.apiValue, cur.featherPx, cur.dilatePx) }
     }
 
     fun updateFeatherPx(value: Int) {
-        _uiState.update { it.copy(featherPx = value.coerceIn(0, 24)) }
+        val clamped = value.coerceIn(0, 24)
+        _uiState.update { it.copy(featherPx = clamped) }
+        val cur = _uiState.value
+        viewModelScope.launch { repository.saveInpaintSettings(cur.selectedModel.apiValue, clamped, cur.dilatePx) }
     }
 
     fun updateDilatePx(value: Int) {
-        _uiState.update { it.copy(dilatePx = value.coerceIn(0, 20)) }
+        val clamped = value.coerceIn(0, 20)
+        _uiState.update { it.copy(dilatePx = clamped) }
+        val cur = _uiState.value
+        viewModelScope.launch { repository.saveInpaintSettings(cur.selectedModel.apiValue, cur.featherPx, clamped) }
     }
 
     fun resetInpaintDefaults() {
@@ -309,6 +330,7 @@ class EditorViewModel(
                 dilatePx = 6
             )
         }
+        viewModelScope.launch { repository.saveInpaintSettings(EraseModelOption.LAMA.apiValue, 9, 6) }
     }
 
     /**
@@ -447,7 +469,7 @@ class EditorViewModel(
                     isViewingCleaned = false,
                     processingPhase = ProcessingPhase.CLEANING,
                     processingProgress = 0.10f,
-                    processingStage = "Colab T4 · ${current.selectedModel.displayName}",
+                    processingStage = "Colab T4 · ${current.selectedModel.displayName} · Fth ${current.featherPx}px · Exp ${current.dilatePx}px",
                     toastMessage = null
                 )
             }
@@ -477,7 +499,7 @@ class EditorViewModel(
                         isViewingCleaned = true,
                         isCompareMode = false,
                         exportedToGallery = false,
-                        toastMessage = "Cleaned with Colab T4 · ${current.selectedModel.displayName}"
+                        toastMessage = "Cleaned on Colab T4 · ${current.selectedModel.displayName} (Fth ${current.featherPx}px · Exp ${current.dilatePx}px)"
                     )
                 }
             }.onFailure { err ->
