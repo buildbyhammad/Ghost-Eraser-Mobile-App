@@ -1,0 +1,5 @@
+spaces
+torch
+opencv-python-headless==4.11.0.86
+numpy>=1.26.4,<2.3
+yt-dlp>=2025.2.19

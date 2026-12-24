@@ -1,0 +1,6 @@
+{
+  "name": "GhostEraser",
+  "description": "Minimal mobile video text-erasing studio with on-device OCR, real-time OpenGL erasing, and Colab LaMa GPU bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

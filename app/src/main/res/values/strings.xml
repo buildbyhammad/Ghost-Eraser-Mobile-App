@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">GhostEraser</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_grab">Capture</string>
+    <string name="nav_queue">Vault</string>
+    <string name="action_import_video">Erase Text</string>
+    <string name="action_import_subtitle">Pick from gallery</string>
+    <string name="action_grab_video">Capture Video</string>
+    <string name="action_grab_subtitle">Download from link</string>
+    <string name="action_try_demo">Demo</string>
+    <string name="section_recent_projects">Recent</string>
+    <string name="empty_projects_title">No videos yet</string>
+    <string name="action_auto_scan">Detect</string>
+    <string name="action_draw_mask">Mask</string>
+    <string name="action_compare">Compare</string>
+    <string name="action_clear_masks">Clear</string>
+    <string name="action_clean">Clean</string>
+    <string name="action_cleaned">Cleaned</string>
+    <string name="action_reprocess">Reprocess</string>
+    <string name="action_export">Export</string>
+    <string name="action_share_video">Share Video</string>
+    <string name="grab_placeholder">Paste video link</string>
+    <string name="queue_empty_title">No saved clips</string>
+    <string name="queue_empty_body">Downloaded videos appear here and in Gallery/Ghosteraser.</string>
+    <string name="colab_pill_connect">Connect Colab</string>
+    <string name="colab_pill_connecting">Connecting…</string>
+    <string name="colab_pill_live">Connected</string>
+    <string name="colab_pill_error">Retry Colab</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_play_pause">Toggle playback</string>
+    <string name="cd_studio_hero">GhostEraser studio visual</string>
+    <string name="cd_project_thumbnail">Video thumbnail</string>
+    <string name="cd_delete_project">Delete project</string>
+    <string name="cd_delete_mask">Delete mask</string>
+    <string name="cd_toggle_mask">Toggle mask visibility</string>
+    <string name="cd_colab_connect">Google Colab connection</string>
+</resources>
